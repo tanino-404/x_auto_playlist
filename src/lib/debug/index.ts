@@ -30,6 +30,7 @@ import type { PostAction, PostActions } from "@/lib/post-actions";
 import type { PostCache } from "@/lib/post-cache";
 import type { Scroller } from "@/lib/scroller";
 import type { Store } from "@/lib/store";
+import { BUILD_INFO } from "@/shared/build-info";
 import { UI_HOST_NAME } from "@/shared/constants";
 import type {
   MediaKind,
@@ -293,6 +294,69 @@ function runPlayerCommand(player: Player, command: unknown, value: unknown): voi
   }
 }
 
+const ENV_LOG_DELAY_MS = 8000;
+const ENV_LOG_PAGE_DELAY_MS = 3000;
+
+/** Which X web client is loaded, judging by the script URLs, and its entry file names. */
+function describeClient(): { client: string; scripts: string[] } {
+  const clients = new Set<string>();
+  const scripts = new Set<string>();
+  for (const script of document.querySelectorAll("script[src]")) {
+    const path = (script.getAttribute("src") ?? "").split(/[?#]/)[0] ?? "";
+    for (const client of ["x-web", "responsive-web"]) {
+      if (path.includes(`/${client}/`)) {
+        clients.add(client);
+      }
+    }
+    const file = path.slice(path.lastIndexOf("/") + 1);
+    if (file.startsWith("entry-client") || file.startsWith("main")) {
+      scripts.add(file.replace(/\d{5,}/g, "#"));
+    }
+  }
+  return { client: [...clients].join("+") || "unknown", scripts: [...scripts] };
+}
+
+/** One line about the environment, for bug reports. No user data. */
+function logEnvironment({ store, postCache, navigation }: DebugDeps): void {
+  try {
+    const { client, scripts } = describeClient();
+    const count = (selector: string) => document.querySelectorAll(selector).length;
+    console.info(
+      [
+        "[XAP] env",
+        `version=${BUILD_INFO.version}`,
+        `build=${BUILD_INFO.builtAt.replace(" ", "T")}`,
+        `page=${navigation.current.peek().kind}`,
+        `client=${client}`,
+        `scripts=${scripts.join(",") || "none"}`,
+        `tweet=${count('article[data-testid="tweet"]')}`,
+        `dataHref=${count('[data-href*="/status/"]')}`,
+        `article=${count("article")}`,
+        `auto=${store.playlist.peek().auto.items.length}`,
+        `cache=${postCache.size()}`,
+        `collector=${store.collectorStatus.peek()}`,
+      ].join(" "),
+    );
+  } catch {
+    // Diagnostics only.
+  }
+}
+
+/** Logs the environment shortly after start and after each change of the page kind. */
+function installEnvironmentLog(deps: DebugDeps): void {
+  setTimeout(() => logEnvironment(deps), ENV_LOG_DELAY_MS);
+  let kind = deps.navigation.current.peek().kind;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  deps.navigation.current.subscribe((page) => {
+    if (page.kind === kind) {
+      return;
+    }
+    kind = page.kind;
+    clearTimeout(timer);
+    timer = setTimeout(() => logEnvironment(deps), ENV_LOG_PAGE_DELAY_MS);
+  });
+}
+
 export function installDebugHooks(deps: DebugDeps): void {
   const { store, player, postCache, contextTarget, postActions } = deps;
 
@@ -382,6 +446,8 @@ export function installDebugHooks(deps: DebugDeps): void {
         console.warn("x-auto-playlist: unknown debug action", detail.action);
     }
   });
+
+  installEnvironmentLog(deps);
 
   console.info(`x-auto-playlist: debug hooks installed ("${DEBUG_EVENT}")`);
 }

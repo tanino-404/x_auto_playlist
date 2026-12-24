@@ -15,6 +15,8 @@ export const en: Record<keyof typeof ja, string> = {
   "panel.clear.label": "Clear the playlist",
   "panel.banner.broken": "Can't read data from X. The extension may need an update",
   "panel.banner.rateLimited": "Waiting for X's rate limit to reset",
+  "panel.banner.stale": "The extension was updated. Reload this X tab",
+  "panel.banner.stale.reload": "Reload",
 
   // Playlist rows
   "list.label": "Playlist",
@@ -167,4 +169,10 @@ export const en: Record<keyof typeof ja, string> = {
   "settings.postActions.label": "Post actions in the player (like / repost)",
   "settings.postActions.aria": "Post actions in the player",
   "settings.postActions.note": "Shows like and repost buttons. Sends to X only when you press one.",
+  "settings.about.title": "About",
+  "settings.about.name": "Name",
+  "settings.about.version": "Version",
+  "settings.about.built": "Built",
+  "settings.about.diagnostic": " (diagnostic)",
+  "settings.about.note": "After an update, reload the X tab to apply it",
 };

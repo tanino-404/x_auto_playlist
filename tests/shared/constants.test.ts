@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { GRAPHQL_URL_PATTERN } from "@/shared/constants";
 
+// The pattern is matched against the path of a URL, not the whole URL.
 describe("GRAPHQL_URL_PATTERN", () => {
-  it("extracts the operation name from a GraphQL URL", () => {
-    const url = "https://x.com/i/api/graphql/AbC123/HomeTimeline?variables=%7B%7D";
-    const match = url.match(GRAPHQL_URL_PATTERN);
-    expect(match?.[1]).toBe("HomeTimeline");
-  });
+  it.each(["/i/api/graphql/AbC123/HomeTimeline", "/graphql/AbC123/HomeTimeline"])(
+    "extracts the operation name from %s",
+    (path) => {
+      expect(GRAPHQL_URL_PATTERN.exec(path)?.[1]).toBe("HomeTimeline");
+    },
+  );
 
-  it("does not match unrelated URLs", () => {
-    const url = "https://x.com/i/api/1.1/some/other/endpoint.json";
-    expect(GRAPHQL_URL_PATTERN.test(url)).toBe(false);
-  });
+  it.each(["/i/api/1.1/some/other/endpoint.json", "/proxy/graphql/AbC123/HomeTimeline"])(
+    "does not match %s",
+    (path) => {
+      expect(GRAPHQL_URL_PATTERN.test(path)).toBe(false);
+    },
+  );
 });

@@ -337,6 +337,68 @@ describe("parseTimelineResponse: robustness", () => {
   });
 });
 
+describe("repost aliases", () => {
+  const tweet = (restId: string, legacy: Record<string, unknown> = {}) => ({
+    __typename: "Tweet",
+    rest_id: restId,
+    legacy: {
+      full_text: "",
+      extended_entities: {
+        media: [{ type: "photo", media_key: restId, media_url_https: "https://p/x.jpg" }],
+      },
+      ...legacy,
+    },
+  });
+  const repostOf = (restId: string, original: unknown) =>
+    tweet(restId, { retweeted_status_result: { result: original } });
+  const timelineOf = (...results: unknown[]) => ({
+    data: {
+      x: {
+        instructions: [
+          {
+            type: "TimelineAddEntries",
+            entries: results.map((result, index) => ({
+              entryId: `tweet-${index}`,
+              content: { itemContent: { tweet_results: { result } } },
+            })),
+          },
+        ],
+      },
+    },
+  });
+
+  it("puts the repost id on the original only", () => {
+    const quoted = tweet("3");
+    const original = { ...tweet("2"), quoted_status_result: { result: quoted } };
+    const posts = parseTweetResults(repostOf("1", original), NOW);
+    expect(posts.map((post) => [post.postId, post.aliasIds])).toEqual([
+      ["2", ["1"]],
+      ["3", undefined],
+    ]);
+    expect(posts[1]).not.toHaveProperty("aliasIds");
+    expect(parseTweetResult(tweet("2"), NOW)).not.toHaveProperty("aliasIds");
+  });
+
+  it("merges aliases of duplicates without repeating posts or media", () => {
+    const posts = parseTimelineResponse(
+      timelineOf(
+        tweet("2"),
+        repostOf("10", tweet("2")),
+        repostOf("11", tweet("2")),
+        repostOf("10", tweet("2")),
+      ),
+      NOW,
+    );
+    expect(posts.map((post) => [post.postId, post.aliasIds])).toEqual([["2", ["10", "11"]]]);
+    expect(posts.flatMap((post) => post.items.map((item) => item.id))).toEqual(["2"]);
+  });
+
+  it("keeps the alias when the original is listed after the repost", () => {
+    const posts = parseTimelineResponse(timelineOf(repostOf("10", tweet("2")), tweet("2")), NOW);
+    expect(posts.map((post) => [post.postId, post.aliasIds])).toEqual([["2", ["10"]]]);
+  });
+});
+
 describe("inspectTimelineResponse", () => {
   it("counts content entries but not cursors", () => {
     const inspection = inspectTimelineResponse(loadFixture("home-timeline.json"), NOW);

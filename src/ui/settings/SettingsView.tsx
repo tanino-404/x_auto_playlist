@@ -5,6 +5,7 @@
 import type { ComponentChildren } from "preact";
 import { type MessageKey, t } from "@/lib/i18n";
 import type { Store } from "@/lib/store";
+import { BUILD_INFO } from "@/shared/build-info";
 import type { Settings } from "@/shared/types";
 import { ChevronLeftIcon } from "@/ui/components/icons";
 import "@/ui/settings/settings.css";
@@ -245,6 +246,21 @@ export function SettingsView({ store, onBack }: SettingsViewProps) {
           t("settings.postActions.label"),
           t("settings.postActions.aria"),
         )}
+        <section class="xap-settings__about" data-xap-about="true">
+          <h3 class="xap-settings__about-title">{t("settings.about.title")}</h3>
+          <dl class="xap-settings__about-list">
+            <dt>{t("settings.about.name")}</dt>
+            <dd>X Auto Playlist</dd>
+            <dt>{t("settings.about.version")}</dt>
+            <dd class="xap-settings__about-value">{BUILD_INFO.version}</dd>
+            <dt>{t("settings.about.built")}</dt>
+            <dd>
+              <span class="xap-settings__about-value">{BUILD_INFO.builtAt}</span>
+              {BUILD_INFO.diagnostic && t("settings.about.diagnostic")}
+            </dd>
+          </dl>
+          <p class="xap-settings__about-note">{t("settings.about.note")}</p>
+        </section>
       </div>
     </div>
   );

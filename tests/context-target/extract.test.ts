@@ -6,8 +6,8 @@ import {
   postIdFromHref,
 } from "@/lib/context-target/extract";
 
-// Minimal fake DOM: supports `tag`, `tag[attr="v"]` and `tag[attr*="v"]` selectors.
-const SELECTOR_PATTERN = /^([a-z]+)(?:\[([a-z-]+)(\*?)="([^"]*)"\])?$/;
+// Minimal fake DOM: supports `tag`, `tag[attr="v"]`, `tag[attr*="v"]` and `[attr*="v"]` selectors.
+const SELECTOR_PATTERN = /^([a-z]*)(?:\[([a-z-]+)(\*?)="([^"]*)"\])?$/;
 
 class FakeElement implements ElementLike {
   parent: FakeElement | null = null;
@@ -22,6 +22,9 @@ class FakeElement implements ElementLike {
       this.children.push(child);
     }
   }
+  get parentElement(): FakeElement | null {
+    return this.parent;
+  }
   getAttribute(name: string): string | null {
     return this.attrs[name] ?? null;
   }
@@ -31,7 +34,7 @@ class FakeElement implements ElementLike {
       throw new Error(`unsupported selector ${selector}`);
     }
     const [, tag, attr, star, value] = m;
-    if (tag !== this.tag) {
+    if (tag !== "" && tag !== this.tag) {
       return false;
     }
     if (attr === undefined || value === undefined) {
@@ -137,5 +140,81 @@ describe("findArticle", () => {
     expect(findArticle(span)).toBe(generic);
 
     expect(findArticle(el("div"))).toBeNull();
+  });
+});
+
+describe("rewritten client (2026-12)", () => {
+  /** <div role data-href><a href/><article role="none">…</article></div> */
+  const post = (id: string, role: string, ...children: FakeElement[]) =>
+    el(
+      "div",
+      { role, "data-href": `/user${id}/status/${id}` },
+      el("a", { href: `/user${id}/status/${id}` }),
+      el("article", { role: "none" }, ...children),
+    );
+  const idAt = (target: FakeElement) => {
+    const article = findArticle(target);
+    return article === null ? null : extractPostId(article);
+  };
+
+  it("finds the wrapper and reads the id from data-href", () => {
+    const img = el("img");
+    const wrapper = post("111", "article", el("div", {}, img));
+    el("main", {}, wrapper);
+    expect(findArticle(img)).toBe(wrapper);
+    expect(extractPostId(wrapper)).toBe("111");
+    // The wrapper itself (padding around the post) works too.
+    expect(idAt(wrapper)).toBe("111");
+  });
+
+  it("ignores a query string after the id", () => {
+    const wrapper = el("div", { role: "article", "data-href": "/alice/status/112?cxt=abc" });
+    expect(idAt(wrapper)).toBe("112");
+  });
+
+  it.each(["article", "link"])("uses the outermost post for a nested quote (role=%s)", (role) => {
+    const quotedImg = el("img");
+    const outer = post("222", "article", el("div", {}, post("555", role, quotedImg)));
+    el("main", {}, outer);
+    expect(findArticle(quotedImg)).toBe(outer);
+    expect(idAt(quotedImg)).toBe("222");
+  });
+
+  it("keeps neighbouring posts apart", () => {
+    const first = el("img");
+    const second = el("img");
+    el("section", {}, post("1", "article", first), post("2", "article", second));
+    expect(idAt(first)).toBe("1");
+    expect(idAt(second)).toBe("2");
+  });
+
+  it("resolves a post without a wrapper from its own link, also from inside its quote", () => {
+    const img = el("img");
+    const quotedImg = el("img");
+    const article = el(
+      "article",
+      {},
+      img,
+      post("555", "link", quotedImg),
+      el("a", { href: "/alice/status/333" }),
+    );
+    el("main", {}, article);
+    expect(findArticle(img)).toBe(article);
+    expect(idAt(img)).toBe("333");
+    expect(idAt(quotedImg)).toBe("333");
+  });
+
+  it("does not take a page-level article that merely embeds posts for a post", () => {
+    const img = el("img");
+    const heading = el("h1");
+    el("article", {}, heading, post("444", "article", img));
+    expect(idAt(img)).toBe("444");
+    expect(findArticle(heading)).toBeNull();
+  });
+
+  it("ignores data-href values that are not posts", () => {
+    const span = el("span");
+    el("div", { role: "link", "data-href": "/alice" }, span);
+    expect(findArticle(span)).toBeNull();
   });
 });

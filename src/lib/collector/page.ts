@@ -21,6 +21,11 @@ const OPERATION_PAGES: Readonly<Record<string, readonly PageKind[]>> = {
   UserRepostsTimeline: ["user-reposts"],
   SearchTimeline: ["search"],
   TweetDetail: ["status"],
+  // Names used by X's rewritten web client (2026-12). It kept the other names above.
+  HomeLatestTimelineQuery: ["home"],
+  BookmarkTimeline: ["bookmarks"],
+  likesQuery: ["likes"],
+  SearchByRawQuery: ["search"],
 };
 
 export function operationToPageKinds(operation: string): PageKind[] {

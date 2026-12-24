@@ -4,6 +4,10 @@ import type { CollectorDeps } from "@/lib/collector/pipeline";
 import {
   BROKEN_THRESHOLD,
   createCollectorPipeline,
+  KNOWN_PAGE_REPLAY_WINDOW_MS,
+  REPLAY_BUFFER_SIZE,
+  REPLAY_WINDOW_MS,
+  replayWindowMs,
   shouldAppendToAuto,
 } from "@/lib/collector/pipeline";
 import type { PageInfo } from "@/lib/navigation";
@@ -248,16 +252,18 @@ describe("createCollectorPipeline", () => {
 
   describe("shouldAppendToAuto", () => {
     it("matches only when the mode is auto and the operation targets the page kind", () => {
-      expect(shouldAppendToAuto("Likes", "likes", "auto")).toBe(true);
-      expect(shouldAppendToAuto("Likes", "home", "auto")).toBe(false);
-      expect(shouldAppendToAuto("Likes", "likes", "manual")).toBe(false);
-      expect(shouldAppendToAuto("Unknown", "home", "auto")).toBe(false);
+      const likes = getPageInfo("https://x.com/i/history/likes");
+      const home = getPageInfo("https://x.com/home");
+      expect(shouldAppendToAuto("Likes", null, likes, "auto")).toBe(true);
+      expect(shouldAppendToAuto("Likes", null, home, "auto")).toBe(false);
+      expect(shouldAppendToAuto("Likes", null, likes, "manual")).toBe(false);
+      expect(shouldAppendToAuto("Unknown", null, home, "auto")).toBe(false);
     });
   });
 
   describe("replay buffer (X prefetches the destination page before the URL changes)", () => {
     // The response() helper stamps a fixed receivedAt (1_790_000_000_000) unrelated to the
-    // real wall clock, so Date.now() is pinned near it to control the buffer's 15s age check.
+    // real wall clock, so Date.now() is pinned near it to control the buffer's age check.
     const RECEIVED_AT = 1_790_000_000_000;
 
     it("re-evaluates a buffered response once navigation.current catches up to it", () => {
@@ -278,16 +284,82 @@ describe("createCollectorPipeline", () => {
       }
     });
 
-    it("does not replay a response older than the 15s replay window", () => {
-      const { handle, added, current } = setup({ url: "https://x.com/home" });
+    /** Buffers `operation` on `from`, moves to `to` after `waitMs`, returns the added batches. */
+    function replayAfter(operation: string, from: string, to: string, waitMs: number) {
+      const { handle, added, current } = setup({ url: from });
       const nowSpy = vi.spyOn(Date, "now").mockReturnValue(RECEIVED_AT);
       try {
-        handle(response("Likes", loadFixture("likes.json")));
+        handle(response(operation, loadFixture("likes.json")));
         expect(added).toEqual([]);
-        // 15s+ later, well past the response's receivedAt.
-        nowSpy.mockReturnValue(RECEIVED_AT + 15_001);
-        current.value = getPageInfo("https://x.com/alice/likes");
+        nowSpy.mockReturnValue(RECEIVED_AT + waitMs);
+        current.value = getPageInfo(to);
+        return added;
+      } finally {
+        nowSpy.mockRestore();
+      }
+    }
+
+    it.each([
+      ["likesQuery", "https://x.com/home", "https://x.com/i/history/likes"],
+      ["Likes", "https://x.com/home", "https://x.com/alice/likes"],
+      ["BookmarkTimeline", "https://x.com/home", "https://x.com/i/history"],
+      ["HomeLatestTimelineQuery", "https://x.com/i/history", "https://x.com/home"],
+    ])("viewer's own page: %s is replayed for up to 5 minutes", (operation, from, to) => {
+      expect(KNOWN_PAGE_REPLAY_WINDOW_MS).toBe(300_000);
+      expect(replayAfter(operation, from, to, KNOWN_PAGE_REPLAY_WINDOW_MS)).toHaveLength(1);
+      expect(replayAfter(operation, from, to, KNOWN_PAGE_REPLAY_WINDOW_MS + 1)).toEqual([]);
+    });
+
+    it.each([
+      ["UserOriginalsTimeline", "https://x.com/alice"],
+      ["UserMedia", "https://x.com/alice/media"],
+      ["SearchByRawQuery", "https://x.com/search?q=cats"],
+      ["TweetDetail", "https://x.com/alice/status/1"],
+    ])("unknown whose page: %s is replayed for 15s only", (operation, to) => {
+      expect(REPLAY_WINDOW_MS).toBe(15_000);
+      const from = "https://x.com/home";
+      expect(replayAfter(operation, from, to, REPLAY_WINDOW_MS)).toHaveLength(1);
+      expect(replayAfter(operation, from, to, REPLAY_WINDOW_MS + 1)).toEqual([]);
+    });
+
+    it("a response whose variables name the page gets the long window", () => {
+      const target = { type: "post", postId: "1" } as const;
+      expect(replayWindowMs("TweetDetail", target)).toBe(KNOWN_PAGE_REPLAY_WINDOW_MS);
+      expect(replayWindowMs("TweetDetail", null)).toBe(REPLAY_WINDOW_MS);
+      expect(replayWindowMs("Unknown", null)).toBe(REPLAY_WINDOW_MS);
+    });
+
+    it("own-page and other responses do not push each other out", () => {
+      const { handle, added, current } = setup({ url: "https://x.com/explore" });
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(RECEIVED_AT);
+      try {
+        handle(response("likesQuery", loadFixture("likes.json")));
+        handle(response("SearchByRawQuery", loadFixture("likes.json")));
+        for (let i = 0; i < REPLAY_BUFFER_SIZE - 1; i++) {
+          handle(response("TweetDetail", loadFixture("likes.json")));
+          handle(response("HomeTimeline", loadFixture("likes.json")));
+        }
+        current.value = getPageInfo("https://x.com/i/history/likes");
+        expect(added).toHaveLength(1);
+        current.value = getPageInfo("https://x.com/search?q=cats");
+        expect(added).toHaveLength(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("drops the oldest response of a group beyond the limit", () => {
+      const { handle, added, current } = setup({ url: "https://x.com/explore" });
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(RECEIVED_AT);
+      try {
+        handle(response("likesQuery", loadFixture("likes.json")));
+        for (let i = 0; i < REPLAY_BUFFER_SIZE; i++) {
+          handle(response("HomeTimeline", loadFixture("likes.json")));
+        }
+        current.value = getPageInfo("https://x.com/i/history/likes");
         expect(added).toEqual([]);
+        current.value = getPageInfo("https://x.com/home");
+        expect(added).toHaveLength(REPLAY_BUFFER_SIZE);
       } finally {
         nowSpy.mockRestore();
       }

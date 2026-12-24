@@ -20,6 +20,10 @@ describe("operationToPageKinds", () => {
     ["UserRepostsTimeline", ["user-reposts"]],
     ["SearchTimeline", ["search"]],
     ["TweetDetail", ["status"]],
+    ["HomeLatestTimelineQuery", ["home"]],
+    ["BookmarkTimeline", ["bookmarks"]],
+    ["likesQuery", ["likes"]],
+    ["SearchByRawQuery", ["search"]],
   ])("%s → %j", (operation, kinds) => {
     expect(operationToPageKinds(operation)).toEqual(kinds);
   });

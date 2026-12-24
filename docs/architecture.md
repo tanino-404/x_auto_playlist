@@ -78,6 +78,8 @@
 | `hotkeys` | ISOLATED | キーボードショートカット。入力欄フォーカス時は無効 | §6.7 |
 | `ui/SidePanel` | ISOLATED | 一覧、選択、ダブルクリック再生、削除、並べ替え、再生操作、設定、トースト、幅変更 | §7.1 |
 | `ui/PlayerWindow` | ISOLATED | 映像、コントロールバー、シークバー、VLC 風音量、メディア情報、フルスクリーン、ドラッグ移動 | §7.2 |
+| `extension-context` | ISOLATED | 拡張機能の更新で、このタブのスクリプトが古くなった（拡張機能と通信できなくなった）ことを検知する。再生は続け、パネルで再読み込みを案内する。アイコンが押されたら `background` がタブを再読み込みする | 未ログインのページで確認（2026-12-24） |
+| `host-guard` | ISOLATED | X の起動処理が当拡張機能の表示部分をページから外したとき、付け直す（最大 20 回） | 未ログインのページで確認（2026-12-24） |
 | `bridge` | ISOLATED | SW とのメッセージ（開閉、右クリック追加、バッジ件数） | |
 | `background` | SW | アイコンクリック → `TOGGLE_PANEL`、右クリックメニュー登録（`documentUrlPatterns: ["https://x.com/*"]`, `contexts: ["all"]`）、バッジ、起動時に `storage.session.setAccessLevel("TRUSTED_AND_UNTRUSTED_CONTEXTS")` | `default_popup` は設定しない |
 
@@ -161,6 +163,18 @@ interface Settings { /* S-01〜S-18。既定値は要件 §5 */ }
    | 個人ページ 返信 `/<user>/with_replies`（v1.1） | `UserRepliesTimeline` | 同上 |
    | 個人ページ リポスト `/<user>/reposts`（v1.1） | `UserRepostsTimeline` | 同上。全エントリが `retweeted_status_result` 入り |
 
+   **2026-12 の X の画面刷新（v1.1.2）**：X が Web クライアントを作り直した。旧形式と新形式の両方を読む。
+
+   | 項目 | 旧 | 新 | 確認 |
+   |---|---|---|---|
+   | 通信先 | `x.com/i/api/graphql/…` | `api.x.com/graphql/…`（fetch） | 実機（未ログイン） |
+   | フォロー中欄の操作名 | `HomeLatestTimeline` | `HomeLatestTimelineQuery`（`data.home.home_timeline_urt`。おすすめ欄は `HomeTimeline` のまま） | X のスクリプトのみ |
+   | ブックマーク／いいね／検索の操作名 | `Bookmarks` / `Likes` / `SearchTimeline` | `BookmarkTimeline` / `likesQuery` / `SearchByRawQuery` | X のスクリプトのみ |
+   | メディア | `legacy.extended_entities.media[]` | `media_entities2[]`（`media_key` 無し） | 実機（未ログイン） |
+   | 本文 | `legacy.full_text` | `details.full_text` | 実機（未ログイン） |
+   | リポスト／引用 | `legacy.retweeted_status_result` / `quoted_status_result` | `legacy.retweeted_status_results` / `quoted_tweet_results` | X のスクリプトのみ |
+   | いいね等の状態 | `legacy.favorited` ほか | `perspective.favorited` ほか | X のスクリプトのみ |
+
    位置は固定せず、`instructions` を再帰的に探して `TimelineAddEntries` と `TimelineAddToModule` の両方を拾う（構造変更に強くする）。
 2. `collector` が各エントリの `tweet_results.result` を解釈する。
    - `__typename` が `TweetWithVisibilityResults` なら `.tweet` を使う。`TweetTombstone` / `TweetUnavailable` は無視。
@@ -195,6 +209,7 @@ interface Settings { /* S-01〜S-18。既定値は要件 §5 */ }
 1. `context-target` が `contextmenu`（capture）で `event.target` を記録。
 2. SW の `contextMenus.onClicked`（`contexts: ["all"]`、x.com のみ）→ `bridge` へ `ADD_FROM_CONTEXT { position: "end" | "next" }`。
 3. `context-target` が記録要素から `article[data-testid="tweet"]` を辿り、`time` の親 `a[href*="/status/"]` から postId を得る（引用投稿の内側リンクを誤って拾わないため `time` を優先）。
+   新しい画面（2026-12〜）では投稿の枠が `[data-href*="/status/"]` になり、`data-testid` と `time` が無い。その場合は一番外側の枠の `data-href` から postId を得る。リポストは元投稿とリポストのどちらの ID でも引けるよう、`post-cache` が別名（`aliasIds`）を持つ。
 4. `post-cache` から `ParsedPost` を引き、`manual.items` に全メディアを追加（末尾または現在の次）。
 5. 見つからない場合（拡張機能の読み込み前に表示された投稿など）：トースト「この投稿の情報を取得できませんでした。ページを再読み込みしてください」。**自前でリクエストは送らない。**
 6. トースト表示、バッジ更新。
@@ -203,13 +218,18 @@ interface Settings { /* S-01〜S-18。既定値は要件 §5 */ }
 
 - Navigation API の `navigate` イベントで検知（保険で `pushState` / `replaceState` ラップと `popstate`）。
 - URL からページ種別を判定：`/home`、**`/i/history`（ブックマーク。旧 `/i/bookmarks` はここへ転送される）**、**`/i/history/likes`（いいね。旧 `/<user>/likes` も残す）**、`/<user>/media`、`/search`、`/<user>/status/<id>`、その他。（2026-09-28 に実機で確認。X は「履歴」画面にブックマークといいねをタブとしてまとめた。通信名は従来どおり `Bookmarks` / `Likes`）
-- 種別または URL が変わったら `auto` を空にし `pageKey` を更新。**再生中の項目は続けて再生**し、自動モードでは終了後に停止する（次の項目が無くなるため）。マニュアルは影響なし。
+- `pageKey`（種別＋パス。検索は `q`・`f`・`pf`・`lf`、個人ページは `sort` も含む。X は読み込み後に `/i/status/<id>` を `/<user>/status/<id>` へ書き換えるなど URL を直すため、同じ一覧の URL は同じ値にそろえる：投稿は id だけ、個人ページは小文字、ブックマークといいねはそれぞれ 1 つ）が変わったら、`auto` を移動先のページの一覧に入れ替える（覚えていなければ空。下の「復元」）。**再生中の項目は続けて再生**し、自動モードでは終了後に停止する（次の項目が無くなるため）。マニュアルは影響なし。
+- **HTML に埋め込まれた最初のデータ（v1.1.2、`interceptor/server-data.ts`）**：ログイン中にページをリロードすると、X は最初の一覧を通信で取らず HTML に埋め込んで渡す（履歴のいいねで実機確認）。インラインスクリプトが `$_TSR.router.dehydratedData` に入れる `messagesBeforeDehydration`（配列）と `graphqlRequestStream`（ReadableStream）を読む。ストリームは X が読む前に `tee()` で分け、片方を X に返す。メッセージは「開始（操作名・`key`＝queryId＋変数）」と「完了（応答の JSON 文字列）」で、`requestId` で対応付け、通信の応答と同じ経路に流す。形が違えば何もしない。
+- **読み込み直後の応答（v1.1.2）**：`interceptor` はページの最初から動くが、受け取り側（ISOLATED world）はページが落ち着いてから動く。その間に届いた応答は `interceptor` が預かり（最大 30 件、先に届いた方を優先）、受け取り側の準備完了の合図（`RECEIVER_READY_MESSAGE_TYPE`）で順に渡す。X は同じデータを取り直さないため、ここで失うと最初の数件がずっと出ない。
+- **先読みへの対応（v1.1.2）**：X はリンクにマウスを乗せた時点で移動先のデータを取る。URL が変わる前に届いた応答は一時保管し、移動後に一覧へ入れる。**一覧を空にしてから保管分を入れる**（逆順だと消える。いいね欄が時々空になった原因）。保管は、宛先のページが確定できる応答（下の「宛先の判定」、または本人のページ＝ホーム・ブックマーク・いいね）が 5 分、確定できない応答は 15 秒。件数は本人のページとその他で別々に 20 件まで。
+- **宛先の判定（v1.1.2、`collector/target.ts`）**：操作名では種別しか分からず、同じ種別の別ページ（別の人、別の検索、別の投稿）の先読みが今の一覧に混ざる。応答の URL の `variables` にある `screenName`／`focalTweetId`／`rawQuery` を今の URL と照合し、一致しない応答は混ぜずに保管する。検索はタブ（`product` と `f`）と絞り込み、個人ページは並び順（`sortByMostLiked` と `sort`）とタブ（`/<user>` は `UserOriginalsTimeline`、`/<user>/all` は `UserTweets`）も見る。`variables` に宛先が無い応答（旧クライアントなど）は種別だけで判定する。
+- **戻ったときの復元（v1.1.2）**：X は一度開いたページのデータを使い回し、戻っても通信しない。そのため離れるときの一覧をページごとに覚え（メモリのみ、最大 10 ページ、30 分）、戻ったら復元する。利用者が空にした一覧は復元しない。
 - `post-cache` は遷移しても保持する（同じタブ内なら投稿情報は使い回せる）。
 
 ### 6.6 自動スクロール（再生中のみ）
 
-- 条件：自動モード・再生中・残り項目が 3 件以下。
-- 動作：`window.scrollBy` で画面 1 枚分ずつ、**最短 5 秒間隔**。応答が来たら一旦止める。
+- 条件：自動モード・再生中・残り項目が 5 件以下。
+- 動作：`window.scrollBy` で少しずつ、設定 S-13 の間隔を空けて行う（1 回の量と間隔は下記）。応答を待たず、間隔ごとに再スクロールする。
 - 制限検知：`interceptor` が渡す status が 429、または `x-rate-limit-remaining` が 5 未満なら、`x-rate-limit-reset` まで（不明なら 60 秒）待つ。UI に「X の読み込み制限のため待機中」と出す。
 - S-13 の「速さ」は間隔（v1.1：ゆっくり＝4 秒、普通＝2 秒、速い＝0.8 秒。1 回の量は画面 1／1.5／2.5 枚分。残り 5 件以下で発火、動画の残り 15 秒未満で残り 2 件以下なら即時）。
 - **全画面中の読み込み（v1.1.1）**：X は `document.fullscreenElement` が非 null の間、タイムラインの行の描画更新と続きの読み込みを止める（実機確認 2026-10-08。ページ本体を全画面にしても同じ）。そのため MAIN world の `fullscreen-shim` が、全画面要素が当拡張機能のホストのときだけ `document.fullscreenElement` / `webkitFullscreenElement` / `webkitIsFullScreen` を `null` / `false` に見せる（`document` の own property。ISOLATED 側は本来の値を見る）。さらに X は **`fullscreenchange` イベントの受信を契機に凍結する**ため、MAIN world の `addEventListener` を包み、当拡張機能の全画面に由来する `fullscreenchange` だけを X のリスナーに渡さない（イベント自体は止めないので ISOLATED 側には届く）。X 自身の動画全画面には影響しない。
@@ -230,7 +250,8 @@ interface Settings { /* S-01〜S-18。既定値は要件 §5 */ }
 - 現在の状態（いいね済み等）は `collector` が投稿の `legacy.favorited` / `bookmarked` / `retweeted` を `PlaylistItem.post` に入れて持つ。操作成功で反転し、同じ投稿の全項目に反映する。
 - 失敗（401/403/429/queryId 不明）はトーストで知らせ、状態は変えない。
 - 設定 S-20 で OFF にでき、OFF ならボタン自体を出さない。
-- **実機結果（2026-09-28）**：いいね・リポストは成功。**ブックマーク（CreateBookmark）は queryId・本文が X 本体と同一でも 404**。X が一部操作に要求する署名ヘッダ `x-client-transaction-id`（X のコードがリクエストごとに生成）が無いためと判断。署名の再現は行わず、X 本来のボタンを自動で押す回避も採用しない（実行環境の安全判定で拒否）。よって**ブックマークのボタンは出さない**。いいね・リポストも将来同じ要求が始まれば動かなくなる可能性がある（§11）。
+- **X の新しいクライアント（2026-12、v1.1.2）**：送信先は `https://api.x.com/graphql/<id>/<操作名>`、本文は `{ queryId, variables: { tweetId } }`。操作名は `FavoriteTweet`／`likeButtonControlUnfavoriteMutation`／`CreateRetweet`／`retweetButtonUnretweetMutation`。queryId は `abs.twimg.com/x-web/x-web/assets/*.js` の `params:{id:…,name:…,operationKind:"mutation"}` から拾う（ページが読み込み済みのファイルだけ、最大 400 本、見つかった時点で終了）。旧クライアントの方式も残し、今のページがどちらかで使い分ける。署名ヘッダは付けない。偽の X を相手にした実ブラウザの確認で、4 操作とも 1 回押すごとに 1 件だけ送ること、404 のとき再送せず知らせを出すことを確認済み。本物の X でも、いいね・リポストができることをホストが確認済み（2026-12-24）。
+- **実機結果（2026-09-28、旧クライアント）**：いいね・リポストは成功。**ブックマーク（CreateBookmark）は queryId・本文が X 本体と同一でも 404**。X が一部操作に要求する署名ヘッダ `x-client-transaction-id`（X のコードがリクエストごとに生成）が無いためと判断。署名の再現は行わず、X 本来のボタンを自動で押す回避も採用しない（実行環境の安全判定で拒否）。よって**ブックマークのボタンは出さない**。いいね・リポストも将来同じ要求が始まれば動かなくなる可能性がある（§11）。
 
 ## 7. UI 設計
 
@@ -315,6 +336,8 @@ src/
     types.ts                   PlaylistItem など
     messages.ts                SW ↔ content のメッセージ定義
     constants.ts               操作名一覧、既定値
+    build-info.ts              バージョンとビルド日時（F-67）。ビルド時に埋め込む。マニフェストからは読まない
+                               （更新後に再読み込みしていないタブでは、実際に動いている古い方を示すため）
 tests/                         Vitest（collector を中心に）
 docs/
 ```
@@ -350,7 +373,7 @@ docs/
 |---|---|
 | X の内部構造変更（操作名、JSON の形、投稿者欄の移動など。2026 年だけで 3 回の大きな変更） | `collector` に閉じ込める。fixture を残し、壊れたら fixture を更新して直す。UI に「収集できません」を出す |
 | queryId の変更（2〜4 週間ごと） | queryId を見ない。操作名だけで照合 |
-| 読み込み制限（429） | 自動スクロールは再生中のみ・最短 5 秒間隔。制限検知で待機 |
+| 読み込み制限（429） | 自動スクロールは再生中のみ・S-13 の間隔（0.8〜4 秒）を空ける。制限検知で待機 |
 | 規約（スクレイピング禁止条項） | 自前リクエストを送らず、X が取得した応答を受け身で読むだけにする。個人利用に限る。自動スクロールは控えめにする。凍結リスクはゼロではないことをホストが了承済み |
 | フルスクリーンにパネルを含められない | 段階 1 で確認。不可なら F-4B の代替 |
 | 投稿操作（F-4C）は X への書き込み。自動操作とみなされアカウントに制限がかかる可能性、queryId の変更で壊れる可能性 | ユーザーの明示操作 1 回につき 1 件だけ送る。queryId は 2 系統で学習。失敗は静かに知らせる。設定で OFF にできる。ホストがリスクを了承済み |

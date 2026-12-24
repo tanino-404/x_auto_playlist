@@ -1,7 +1,11 @@
 // ISOLATED-world receiver for responses forwarded by the MAIN-world interceptor.
 
-import type { InterceptedResponse, ObservedMutation } from "@/shared/messages";
-import { isInterceptedResponse, isObservedMutation } from "@/shared/messages";
+import type { InterceptedResponse, ObservedMutation, ReceiverReady } from "@/shared/messages";
+import {
+  isInterceptedResponse,
+  isObservedMutation,
+  RECEIVER_READY_MESSAGE_TYPE,
+} from "@/shared/messages";
 
 // Development-only diagnostic logging; stripped from production builds.
 const DEBUG = import.meta.env.DEV;
@@ -15,7 +19,7 @@ export function listenInterceptedResponses(
       return;
     }
     if (DEBUG) {
-      console.debug(`[XAP] received ${event.data.operation} status=${event.data.status}`);
+      console.info(`[XAP] received ${event.data.operation} status=${event.data.status}`);
     }
     try {
       handler(event.data);
@@ -44,4 +48,13 @@ export function listenObservedMutations(handler: (mutation: ObservedMutation) =>
   };
   window.addEventListener("message", onMessage);
   return () => window.removeEventListener("message", onMessage);
+}
+
+/**
+ * Tells the MAIN-world interceptor that both listeners above are in place, so it hands over the
+ * messages it has kept since the page started. Call it once, after subscribing.
+ */
+export function announceReceiverReady(): void {
+  const message: ReceiverReady = { type: RECEIVER_READY_MESSAGE_TYPE };
+  window.postMessage(message, location.origin);
 }

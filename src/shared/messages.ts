@@ -2,6 +2,8 @@
 // Message contracts between the service worker, the isolated content script,
 // and the MAIN-world interceptor.
 
+import type { XClient } from "@/shared/constants";
+
 /** Service worker → content script (chrome.tabs.sendMessage). */
 export type SwToContentMessage =
   | { type: "TOGGLE_PANEL" }
@@ -55,8 +57,29 @@ export const OBSERVED_MUTATION_MESSAGE_TYPE = "x-auto-playlist:observed-mutation
 
 export interface ObservedMutation {
   type: typeof OBSERVED_MUTATION_MESSAGE_TYPE;
+  /** The name in the URL, i.e. X's own name (see X_WEB_POST_ACTIONS for the "x-web" client). */
   operation: string;
   queryId: string;
+  client: XClient;
+}
+
+/**
+ * Isolated world → MAIN world: the listeners are in place. The interceptor starts with the page but
+ * the isolated side only once the page is idle, so until this arrives the interceptor keeps its
+ * messages instead of posting them; X never requests the first page of a timeline again.
+ */
+export const RECEIVER_READY_MESSAGE_TYPE = "x-auto-playlist:receiver-ready" as const;
+
+export interface ReceiverReady {
+  type: typeof RECEIVER_READY_MESSAGE_TYPE;
+}
+
+export function isReceiverReady(value: unknown): value is ReceiverReady {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { type?: unknown }).type === RECEIVER_READY_MESSAGE_TYPE
+  );
 }
 
 export function isObservedMutation(value: unknown): value is ObservedMutation {
@@ -64,7 +87,9 @@ export function isObservedMutation(value: unknown): value is ObservedMutation {
     typeof value === "object" &&
     value !== null &&
     (value as { type?: unknown }).type === OBSERVED_MUTATION_MESSAGE_TYPE &&
-    typeof (value as { queryId?: unknown }).queryId === "string"
+    typeof (value as { queryId?: unknown }).queryId === "string" &&
+    ((value as { client?: unknown }).client === "legacy" ||
+      (value as { client?: unknown }).client === "x-web")
   );
 }
 

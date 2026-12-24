@@ -63,24 +63,37 @@ function menuTitles(language: ResolvedLanguage): { addToEnd: string; addNext: st
 
 let menuLanguage: ResolvedLanguage | null = null;
 
+/** Menu work runs one step after another, so that two setups never interleave. */
+let menuQueue: Promise<void> = Promise.resolve();
+
+function queueMenuTask(task: () => void | Promise<void>): void {
+  menuQueue = menuQueue.then(task).catch((error: unknown) => {
+    // A failed step must not block the later ones.
+    console.debug("x-auto-playlist: contextMenus task failed", error);
+  });
+}
+
+function createMenuItem(id: string, title: string): void {
+  chrome.contextMenus.create(
+    { id, title, contexts: ["all"], documentUrlPatterns: ["https://x.com/*"] },
+    () => {
+      // Reading lastError keeps Chrome from reporting it as unchecked.
+      const error = chrome.runtime.lastError;
+      if (error !== undefined) {
+        console.debug("x-auto-playlist: contextMenus.create failed", id, error.message);
+      }
+    },
+  );
+}
+
 async function setupContextMenus(): Promise<void> {
   try {
     const language = await readMenuLanguage();
     const titles = menuTitles(language);
     menuLanguage = language;
     await chrome.contextMenus.removeAll();
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_IDS.addToEnd,
-      title: titles.addToEnd,
-      contexts: ["all"],
-      documentUrlPatterns: ["https://x.com/*"],
-    });
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_IDS.addNext,
-      title: titles.addNext,
-      contexts: ["all"],
-      documentUrlPatterns: ["https://x.com/*"],
-    });
+    createMenuItem(CONTEXT_MENU_IDS.addToEnd, titles.addToEnd);
+    createMenuItem(CONTEXT_MENU_IDS.addNext, titles.addNext);
   } catch (error) {
     console.debug("x-auto-playlist: contextMenus setup failed", error);
   }
@@ -96,6 +109,11 @@ function onSettingsChanged(
     return;
   }
   const language = languageOf(change.newValue);
+  // Queued: a running setup may still create the items with the previous language.
+  queueMenuTask(() => retitleMenus(language));
+}
+
+function retitleMenus(language: ResolvedLanguage): void {
   if (language === menuLanguage) {
     return;
   }
@@ -109,33 +127,85 @@ function onSettingsChanged(
   void update(CONTEXT_MENU_IDS.addNext, titles.addNext);
 }
 
-function sendToTab(tabId: number, message: SwToContentMessage): void {
+function sendToTab(
+  tabId: number,
+  message: SwToContentMessage,
+  onFailure?: (error: unknown) => void,
+): void {
   chrome.tabs.sendMessage(tabId, message).catch((error: unknown) => {
     // Expected on any tab without our content script (i.e. not x.com).
     console.debug(`x-auto-playlist: could not deliver "${message.type}" to tab`, tabId, error);
+    onFailure?.(error);
   });
+}
+
+/** Same key as the store's chrome.storage.local "uiPrefs". */
+const UI_PREFS_KEY = "uiPrefs";
+
+function isMissingReceiver(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes("Receiving end does not exist");
+}
+
+/** Makes the panel open on the next page load. Never throws. */
+async function savePanelOpen(): Promise<void> {
+  try {
+    const stored = await chrome.storage.local.get(UI_PREFS_KEY);
+    const prefs: unknown = stored[UI_PREFS_KEY];
+    await chrome.storage.local.set({
+      [UI_PREFS_KEY]: {
+        ...(typeof prefs === "object" && prefs !== null ? prefs : {}),
+        panelOpen: true,
+      },
+    });
+  } catch (error) {
+    console.debug("x-auto-playlist: could not save uiPrefs before the reload", error);
+  }
+}
+
+/**
+ * After an extension update, x.com tabs that were not reloaded hold no script that we can reach,
+ * so the toolbar button would do nothing. Reloads such a tab, with the panel open.
+ */
+async function recoverTab(tab: chrome.tabs.Tab, tabId: number, error: unknown): Promise<void> {
+  // While a tab is loading, a missing receiver is normal.
+  if (
+    !isMissingReceiver(error) ||
+    tab.url?.startsWith("https://x.com/") !== true ||
+    tab.status !== "complete"
+  ) {
+    return;
+  }
+  await savePanelOpen();
+  try {
+    await chrome.tabs.reload(tabId);
+  } catch (reloadError) {
+    console.debug("x-auto-playlist: could not reload tab", tabId, reloadError);
+  }
 }
 
 export function setupBackground(): void {
   chrome.runtime.onInstalled.addListener(() => {
     void setupSessionAccess();
-    void setupContextMenus();
+    queueMenuTask(setupContextMenus);
   });
 
   chrome.runtime.onStartup.addListener(() => {
     void setupSessionAccess();
-    void setupContextMenus();
+    queueMenuTask(setupContextMenus);
   });
 
   chrome.storage.onChanged.addListener(onSettingsChanged);
 
   chrome.action.onClicked.addListener((tab) => {
-    if (tab.id === undefined) {
+    const tabId = tab.id;
+    if (tabId === undefined) {
       return;
     }
-    sendToTab(tab.id, { type: "TOGGLE_PANEL" });
+    sendToTab(tabId, { type: "TOGGLE_PANEL" }, (error) => void recoverTab(tab, tabId, error));
   });
 
+  // No recovery here: a reload would lose the reading position and the right-clicked post.
   chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (tab?.id === undefined) {
       return;

@@ -9,19 +9,29 @@ import {
   classifyResponse,
   clientLanguage,
   extractQueryIds,
+  extractXWebQueryIds,
   flagOf,
-  hasAllQueryIds,
-  isPostActionOperation,
   isValidQueryId,
   noticeText,
   operationFor,
+  operationNameFor,
+  operationOf,
   type PostAction,
   type PostActionResult,
-  type QueryIds,
   readCsrfToken,
 } from "@/lib/post-actions/logic";
+import {
+  addQueryId,
+  type CachedQueryId,
+  isComplete,
+  type KnownQueryIds,
+  NO_QUERY_IDS,
+  parseCache,
+  serializeCache,
+} from "@/lib/post-actions/query-ids";
+import { clientOfScript, createScriptScanner, pageScriptUrls } from "@/lib/post-actions/scripts";
 import type { Store } from "@/lib/store";
-import type { PostActionOperation } from "@/shared/constants";
+import type { PostActionOperation, XClient } from "@/shared/constants";
 import { POST_ACTION_OPERATIONS, QUERY_ID_CACHE_KEY } from "@/shared/constants";
 import type { PlaylistItem, PostFlags } from "@/shared/types";
 
@@ -34,8 +44,9 @@ export { extractQueryIds } from "@/lib/post-actions/logic";
 
 export interface PostActions {
   toggle(postId: string, action: PostAction): Promise<PostActionResult>;
-  learnQueryId(operation: string, queryId: string): void;
-  /** True once the query ids of all six mutations are known. */
+  /** `operation` is the name in the URL, i.e. the client's own name. */
+  learnQueryId(operation: string, queryId: string, client?: XClient): void;
+  /** True once the ids of the like / repost mutations are known for the page's client. */
   ready: ReadonlySignal<boolean>;
   /** `${postId}:${action}` keys currently being sent (double-click guard). */
   pending: ReadonlySignal<Set<string>>;
@@ -53,7 +64,7 @@ export interface PostActionsDeps {
   fetchImpl?: typeof fetch;
   /** Defaults to the ct0 cookie of document.cookie. */
   getCsrfToken?: () => string | null;
-  /** URLs of X's client bundles. Defaults to the page's abs.twimg.com client-web scripts. */
+  /** URLs of X's client scripts on the page now (either client). Defaults to pageScriptUrls. */
   getBundleUrls?: () => string[];
   /** Defaults to chrome.storage.session; null disables caching. */
   storage?: QueryIdStorage | null;
@@ -63,33 +74,10 @@ export interface PostActionsDeps {
   getLanguage?: () => string | undefined;
 }
 
-interface CachedQueryIds {
-  bundleUrl: string;
-  ids: QueryIds;
-}
-
 const DEFAULT_PRELOAD_DELAY_MS = 5000;
-const BUNDLE_SELECTOR = 'script[src*="abs.twimg.com/responsive-web/client-web/"]';
 
 export function pendingKey(postId: string, action: PostAction): string {
   return `${postId}:${action}`;
-}
-
-function defaultBundleUrls(): string[] {
-  try {
-    return Array.from(document.querySelectorAll<HTMLScriptElement>(BUNDLE_SELECTOR))
-      .map((script) => script.src)
-      .filter((src) => src !== "");
-  } catch {
-    return [];
-  }
-}
-
-/** main.*.js holds the GraphQL operation table; scan it first. */
-function orderBundles(urls: string[]): string[] {
-  const unique = [...new Set(urls)];
-  const isMain = (url: string) => /\/main\.[^/]*\.js/.test(url);
-  return [...unique.filter(isMain), ...unique.filter((url) => !isMain(url))];
 }
 
 function defaultStorage(): QueryIdStorage | null {
@@ -105,20 +93,6 @@ function defaultStorage(): QueryIdStorage | null {
   } catch {
     return null;
   }
-}
-
-function sanitizeIds(value: unknown): QueryIds {
-  const ids: QueryIds = {};
-  if (typeof value !== "object" || value === null) {
-    return ids;
-  }
-  for (const operation of POST_ACTION_OPERATIONS) {
-    const id = (value as Record<string, unknown>)[operation];
-    if (typeof id === "string" && isValidQueryId(id)) {
-      ids[operation] = id;
-    }
-  }
-  return ids;
 }
 
 /** Current flags of `postId` from any item that knows them (playing item first). */
@@ -149,7 +123,7 @@ export function createPostActions(deps: PostActionsDeps): PostActions {
         return null;
       }
     });
-  const getBundleUrls = deps.getBundleUrls ?? defaultBundleUrls;
+  const getBundleUrls = deps.getBundleUrls ?? pageScriptUrls;
   const storage = deps.storage === undefined ? defaultStorage() : deps.storage;
   const getLanguage =
     deps.getLanguage ??
@@ -161,118 +135,114 @@ export function createPostActions(deps: PostActionsDeps): PostActions {
       }
     });
 
-  const ids = signal<QueryIds>({});
-  const observed = new Set<PostActionOperation>();
+  const known = signal<KnownQueryIds>(NO_QUERY_IDS);
+  const pageClient = signal<XClient>("legacy");
   const pendingSet = signal<Set<string>>(new Set());
-  const ready = computed(() => hasAllQueryIds(ids.value));
-  let bundleUrl = "";
-  let disposed = false;
-  let scan: Promise<void> | null = null;
-  let scannedKey: string | null = null;
+  const ready = computed(() => isComplete(known.value[pageClient.value]));
+  const scanner = createScriptScanner(fetchImpl);
+  let observedClient: XClient | null = null;
+  let cached: CachedQueryId[] = [];
+  let filling: Promise<void> = Promise.resolve();
 
-  function persist(): void {
-    if (storage === null) {
-      return;
-    }
-    const cached: CachedQueryIds = { bundleUrl, ids: ids.peek() };
-    storage.set({ [QUERY_ID_CACHE_KEY]: cached }).catch(() => undefined);
+  /** The client this page runs, judged by the scripts it has loaded. Ids are never mixed. */
+  function refreshClient(): XClient {
+    const clients = new Set(getBundleUrls().map(clientOfScript));
+    pageClient.value = clients.has("x-web")
+      ? "x-web"
+      : clients.has("legacy")
+        ? "legacy"
+        : (observedClient ?? "legacy");
+    return pageClient.peek();
   }
 
-  function merge(found: QueryIds): void {
-    const next: QueryIds = { ...ids.peek() };
-    let changed = false;
-    for (const operation of POST_ACTION_OPERATIONS) {
-      const id = found[operation];
-      // An observed id is newer than anything read from a bundle or the cache.
-      if (id === undefined || next[operation] === id || observed.has(operation)) {
-        continue;
-      }
-      next[operation] = id;
-      changed = true;
-    }
-    if (changed) {
-      ids.value = next;
-    }
-  }
-
-  const loadCache: Promise<void> = (async () => {
+  /** Never rejects: only a cache. set() throws synchronously after an extension update. */
+  async function persist(): Promise<void> {
     if (storage === null) {
       return;
     }
     try {
-      const stored = (await storage.get(QUERY_ID_CACHE_KEY))[QUERY_ID_CACHE_KEY];
-      if (typeof stored !== "object" || stored === null) {
-        return;
-      }
-      const cached = stored as Partial<CachedQueryIds>;
-      const cachedUrl = typeof cached.bundleUrl === "string" ? cached.bundleUrl : "";
-      // Reuse only while the page still loads the same bundle (ids change with each deploy).
-      if (cachedUrl !== "" && getBundleUrls().includes(cachedUrl)) {
-        bundleUrl = cachedUrl;
-        merge(sanitizeIds(cached.ids));
-      }
+      await storage.set({ [QUERY_ID_CACHE_KEY]: serializeCache(known.peek(), cached) });
     } catch {
-      // Ignore: the bundle scan fills the ids.
-    }
-  })();
-
-  async function scanBundles(): Promise<void> {
-    const urls = orderBundles(getBundleUrls());
-    const key = urls.join("\n");
-    if (scannedKey === key) {
-      return; // This exact set of bundles was already scanned.
-    }
-    scannedKey = key;
-    const found: QueryIds = {};
-    let foundIn = "";
-    for (const url of urls) {
-      if (disposed || hasAllQueryIds(found)) {
-        break;
-      }
-      try {
-        const response = await fetchImpl(url, { credentials: "omit" });
-        if (!response.ok) {
-          continue;
-        }
-        const extracted = extractQueryIds(await response.text());
-        for (const operation of POST_ACTION_OPERATIONS) {
-          const id = extracted[operation];
-          if (id !== undefined && found[operation] === undefined) {
-            found[operation] = id;
-            foundIn ||= url;
-          }
-        }
-      } catch {
-        // Try the next bundle.
-      }
-    }
-    if (foundIn !== "") {
-      bundleUrl = foundIn;
-      merge(found);
-      persist();
+      // The ids stay in memory; the next page load scans the scripts again.
     }
   }
 
-  /** Loads the cache, then scans the bundles while an id is still missing. Shared by callers. */
-  function ensureQueryIds(): Promise<void> {
-    if (scan === null) {
-      scan = (async () => {
-        await loadCache;
-        if (!hasAllQueryIds(ids.peek())) {
-          await scanBundles();
-        }
-      })().finally(() => {
-        scan = null;
-      });
+  /**
+   * Takes over cached ids whose script the page has loaded (ids change with each deploy). Judged
+   * on every use, because x-web may load that script long after start-up.
+   */
+  async function useCache(client: XClient): Promise<void> {
+    if (storage === null) {
+      return;
     }
-    return scan;
+    try {
+      cached = parseCache((await storage.get(QUERY_ID_CACHE_KEY))[QUERY_ID_CACHE_KEY]);
+    } catch {
+      return; // The script scan fills the ids.
+    }
+    const urls = new Set(getBundleUrls());
+    let next = known.peek();
+    for (const { client: owner, operation, queryId, url } of cached) {
+      if (owner === client && urls.has(url)) {
+        next = addQueryId(next, client, operation, { queryId, source: "cache", url });
+      }
+    }
+    known.value = next;
+  }
+
+  async function scanScripts(client: XClient, isDone: () => boolean): Promise<void> {
+    const before = known.peek();
+    const extract = client === "x-web" ? extractXWebQueryIds : extractQueryIds;
+    await scanner.scan(client, getBundleUrls(), (url, source) => {
+      const found = extract(source);
+      let next = known.peek();
+      for (const operation of POST_ACTION_OPERATIONS) {
+        const queryId = found[operation];
+        if (queryId !== undefined) {
+          next = addQueryId(next, client, operation, { queryId, source: "script", url });
+        }
+      }
+      known.value = next;
+      return isDone();
+    });
+    if (known.peek() !== before) {
+      void persist();
+    }
+  }
+
+  /**
+   * Fills missing ids from the cache, then from the page's scripts. Without `operation`: those of
+   * the buttons. Calls run one after another, so a script is never read twice.
+   */
+  function ensureQueryIds(operation?: PostActionOperation): Promise<void> {
+    filling = filling
+      .then(async () => {
+        const client = refreshClient();
+        const isDone = () => {
+          const ids = known.peek()[client];
+          return isComplete(ids) && (operation === undefined || ids[operation] !== undefined);
+        };
+        const isEnough = () =>
+          operation === undefined ? isDone() : known.peek()[client][operation] !== undefined;
+        if (!isEnough()) {
+          await useCache(client);
+        }
+        if (!isEnough()) {
+          await scanScripts(client, isDone);
+        }
+      })
+      .catch(() => undefined);
+    return filling;
   }
 
   const preloadDelay = deps.preloadDelayMs ?? DEFAULT_PRELOAD_DELAY_MS;
   const preloadTimer =
     preloadDelay >= 0
       ? setTimeout(() => {
-          void ensureQueryIds();
+          // Nothing to prepare while the buttons are switched off (S-20).
+          if (store.settings.peek().postActions) {
+            void ensureQueryIds();
+          }
         }, preloadDelay)
       : null;
 
@@ -297,14 +267,17 @@ export function createPostActions(deps: PostActionsDeps): PostActions {
     if (csrf === null) {
       return { ok: false, action, reason: "unauthorized" };
     }
-    if (ids.peek()[operation] === undefined) {
-      await ensureQueryIds();
+    if (
+      operationNameFor(refreshClient(), operation) !== null &&
+      known.peek()[pageClient.peek()][operation] === undefined
+    ) {
+      await ensureQueryIds(operation);
     }
-    const queryId = ids.peek()[operation];
-    if (queryId === undefined) {
+    const learned = known.peek()[refreshClient()][operation];
+    if (learned === undefined) {
       return { ok: false, action, reason: "no-query-id" };
     }
-    const request = buildRequest(operation, queryId, postId, csrf, clientLanguage(getLanguage()));
+    const request = buildRequest(operation, learned, postId, csrf, clientLanguage(getLanguage()));
     let response: Response;
     try {
       response = await fetchImpl(request.url, request.init);
@@ -317,13 +290,13 @@ export function createPostActions(deps: PostActionsDeps): PostActions {
     } catch {
       body = null;
     }
-    const verdict = classifyResponse(response.status, body);
+    const verdict = classifyResponse(response.status, body, learned.client);
     if (!verdict.ok) {
       // 404: X wants its own per-request signature header, which we cannot reproduce. The
       // query id itself is correct, so it is kept (no resend, no re-learning).
       if (verdict.message !== undefined) {
         console.warn(
-          `x-auto-playlist: ${operation} failed (status ${verdict.status}, code ${verdict.code ?? "-"}): ${verdict.message}`,
+          `x-auto-playlist: ${learned.name} failed (status ${verdict.status}, code ${verdict.code ?? "-"}): ${verdict.message}`,
         );
       }
       return {
@@ -360,18 +333,28 @@ export function createPostActions(deps: PostActionsDeps): PostActions {
         setPending(key, false);
       }
     },
-    learnQueryId(operation, queryId) {
-      if (!isPostActionOperation(operation) || !isValidQueryId(queryId)) {
+    learnQueryId(name, queryId, client = "legacy") {
+      const operation = operationOf(client, name);
+      if (operation === null || !isValidQueryId(queryId)) {
         return;
       }
-      observed.add(operation);
-      if (ids.peek()[operation] !== queryId) {
-        ids.value = { ...ids.peek(), [operation]: queryId };
-        persist();
+      observedClient = client;
+      refreshClient();
+      const next = addQueryId(known.peek(), client, operation, {
+        queryId,
+        source: "observed",
+        url: "",
+      });
+      if (next !== known.peek()) {
+        known.value = next;
+        // Without a script URL the id cannot be cached, and the stored ones must stay as they are.
+        if (next[client][operation]?.url !== "") {
+          void persist();
+        }
       }
     },
     dispose() {
-      disposed = true;
+      scanner.dispose();
       if (preloadTimer !== null) {
         clearTimeout(preloadTimer);
       }

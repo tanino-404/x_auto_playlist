@@ -9,6 +9,10 @@ import type { PostCache } from "@/lib/post-cache";
 import type { Store } from "@/lib/store";
 import { UI_HOST_NAME } from "@/shared/constants";
 
+// Development-only diagnostic logging; stripped from production builds.
+const DEBUG = import.meta.env.DEV;
+const LOGGED_ANCESTORS = 6;
+
 export type AddResult =
   | { ok: true; postId: string; added: number }
   | { ok: false; reason: "no-target" | "no-post-id" | "not-cached" | "no-media" };
@@ -49,6 +53,35 @@ function toElement(target: EventTarget | null): Element | null {
   return null;
 }
 
+/** Debug-only: tag, role and data-* attribute names (never values) of an element. */
+function describeElement(el: Element): string {
+  const role = el.getAttribute("role");
+  const names = Array.from(el.attributes, (attribute) => attribute.name)
+    .filter((name) => name.startsWith("data-"))
+    .map((name) => name.replace(/\d{5,}/g, "#"));
+  return `${el.tagName.toLowerCase()}${role === null ? "" : `(role=${role})`}[${names.join(",")}]`;
+}
+
+function logFailure(reason: string, target: Element | null): void {
+  try {
+    const article = target === null ? null : findArticle(target);
+    const chain: string[] = [];
+    let node = target?.parentElement ?? null;
+    while (node !== null && chain.length < LOGGED_ANCESTORS) {
+      chain.push(describeElement(node));
+      node = node.parentElement;
+    }
+    const dataHref = article !== null && article.getAttribute("data-href") !== null;
+    console.info(
+      `[XAP] context-add failed: ${reason} article=${article !== null} dataHref=${dataHref} ` +
+        `target=${target === null ? "none" : describeElement(target)} ` +
+        `ancestors=${chain.join(" < ") || "none"}`,
+    );
+  } catch {
+    // Diagnostics only.
+  }
+}
+
 export function createContextTarget(deps: { store: Store; postCache: PostCache }): ContextTarget {
   const { store, postCache } = deps;
   let lastTarget: Element | null = null;
@@ -67,6 +100,9 @@ export function createContextTarget(deps: { store: Store; postCache: PostCache }
           ? CONTEXT_MESSAGES.notCached()
           : CONTEXT_MESSAGES.noTarget();
     store.setNotice({ kind: "error", text });
+    if (DEBUG) {
+      logFailure(reason, lastTarget);
+    }
     return { ok: false, reason };
   };
 

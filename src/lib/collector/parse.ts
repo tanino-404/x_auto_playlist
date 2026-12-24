@@ -1,6 +1,13 @@
 // The ONLY place that knows the shape of X's GraphQL responses (docs/architecture.md §1-1, §6.1).
 // Pure functions. Every lookup is defensive: a malformed element is skipped, never thrown on.
 // When X changes its JSON, update this file and tests/fixtures/*.json together.
+//
+// Two formats are read side by side, because X may still serve the previous client:
+//   old  instruction.type, entryId, moduleItems, promotedMetadata, legacy.extended_entities,
+//        legacy.full_text, legacy.retweeted_status_result, quoted_status_result, legacy.favorited
+//   new  (rewritten client, 2026-12) instruction.__typename, entry_id, module_items,
+//        promoted_metadata, media_entities2, details.full_text, legacy.retweeted_status_results,
+//        quoted_tweet_results, perspective.favorited
 
 import type {
   Author,
@@ -80,12 +87,17 @@ function findInstructionArrays(value: unknown, depth = 0, out: unknown[][] = [])
   return out;
 }
 
-/** The entry-like objects of one instruction (entries[], moduleItems[], or a single entry). */
+/** An entry's (or module item's) id: `entryId` in the old format, `entry_id` in the new one. */
+function entryIdOf(record: Json): string | undefined {
+  return asString(record.entryId) ?? asString(record.entry_id);
+}
+
+/** The entry-like objects of one instruction (entries[], module items, or a single entry). */
 function instructionEntries(instruction: unknown): unknown[] {
   if (!isRecord(instruction)) {
     return [];
   }
-  const type = instruction.type;
+  const type = instruction.type ?? instruction.__typename;
   if (typeof type === "string" && !ENTRY_INSTRUCTION_TYPES.has(type)) {
     return [];
   }
@@ -93,8 +105,9 @@ function instructionEntries(instruction: unknown): unknown[] {
   if (Array.isArray(instruction.entries)) {
     result.push(...instruction.entries);
   }
-  if (Array.isArray(instruction.moduleItems)) {
-    result.push(...instruction.moduleItems);
+  const moduleItems = instruction.moduleItems ?? instruction.module_items;
+  if (Array.isArray(moduleItems)) {
+    result.push(...moduleItems);
   }
   if (isRecord(instruction.entry)) {
     result.push(instruction.entry);
@@ -103,27 +116,32 @@ function instructionEntries(instruction: unknown): unknown[] {
 }
 
 function isCursorEntry(entry: unknown): boolean {
-  const entryId = asString(dig(entry, "entryId"));
-  if (entryId?.startsWith("cursor-")) {
+  if (!isRecord(entry)) {
+    return false;
+  }
+  if (entryIdOf(entry)?.startsWith("cursor-")) {
     return true;
   }
-  const content = asRecord(dig(entry, "content"));
+  const content = asRecord(entry.content);
   return (
     content?.entryType === "TimelineTimelineCursor" ||
-    content?.__typename === "TimelineTimelineCursor"
+    content?.__typename === "TimelineTimelineCursor" ||
+    // The new client also accepts a cursor wrapped in an ordinary timeline item.
+    dig(content, "itemContent", "__typename") === "TimelineTimelineCursor"
   );
 }
 
 /**
- * Ads: an entry (or module item) whose entryId starts with "promoted-", or an itemContent
- * carrying promotedMetadata. Their media lives in a card we do not read, so they are dropped.
+ * Ads: an entry (or module item) whose id starts with "promoted-", or an itemContent carrying
+ * promotedMetadata (promoted_metadata in the new format). Their media lives in a card we do not
+ * read, so they are dropped.
  */
 function isPromoted(record: Json): boolean {
-  const entryId = record.entryId;
-  if (typeof entryId === "string" && entryId.startsWith("promoted-")) {
+  if (entryIdOf(record)?.startsWith("promoted-")) {
     return true;
   }
-  return record.promotedMetadata !== undefined && record.promotedMetadata !== null;
+  const metadata = record.promotedMetadata ?? record.promoted_metadata;
+  return metadata !== undefined && metadata !== null;
 }
 
 function isPromotedEntry(entry: unknown): boolean {
@@ -209,10 +227,11 @@ function parseAuthor(tweet: Json): Author {
   };
 }
 
-/** Full text: note_tweet (long posts) wins over legacy.full_text. */
+/** Full text: note_tweet (long posts) wins over details.full_text (new) / legacy.full_text (old). */
 function parseText(tweet: Json): string {
   return (
     asString(dig(tweet, "note_tweet", "note_tweet_results", "result", "text")) ??
+    asString(dig(tweet, "details", "full_text")) ??
     asString(dig(tweet, "legacy", "full_text")) ??
     ""
   );
@@ -316,6 +335,7 @@ function parseMedia(media: unknown, ctx: PostContext): PlaylistItem | null {
     return null;
   }
   const kind = mediaKind(media.type);
+  // The new format has no media_key.
   const id = asString(media.media_key) ?? asString(media.id_str);
   const baseUrl = asString(media.media_url_https);
   if (kind === undefined || id === undefined) {
@@ -372,19 +392,25 @@ function mediaList(tweet: Json): unknown[] {
   if (Array.isArray(extended)) {
     return extended;
   }
+  // New format. Its legacy.entities.media only holds expanded_url, so this must be checked first.
+  if (Array.isArray(tweet.media_entities2)) {
+    return tweet.media_entities2;
+  }
   const basic = dig(tweet, "legacy", "entities", "media");
   return Array.isArray(basic) ? basic : [];
 }
 
 /**
- * The viewer's like / bookmark / repost state of this tweet (F-4C). Omitted when none of the
- * three flags is present (state unknown); a missing individual flag counts as false.
+ * The viewer's like / bookmark / repost state of this tweet (F-4C): `perspective` in the new
+ * format, `legacy` in the old one. Omitted when none of the three flags is present (state
+ * unknown); a missing individual flag counts as false.
  */
 function parsePostFlags(tweet: Json): PostFlags | undefined {
+  const perspective = asRecord(tweet.perspective);
   const legacy = asRecord(tweet.legacy);
-  const favorited = legacy?.favorited;
-  const bookmarked = legacy?.bookmarked;
-  const retweeted = legacy?.retweeted;
+  const favorited = perspective?.favorited ?? legacy?.favorited;
+  const bookmarked = perspective?.bookmarked ?? legacy?.bookmarked;
+  const retweeted = perspective?.retweeted ?? legacy?.retweeted;
   if (
     typeof favorited !== "boolean" &&
     typeof bookmarked !== "boolean" &&
@@ -401,7 +427,7 @@ function parsePostFlags(tweet: Json): PostFlags | undefined {
 
 /** The tweet itself, without following reposts/quotes. */
 function parseSingleTweet(tweet: Json, now: number): ParsedPost | null {
-  const postId = asString(tweet.rest_id) ?? asString(dig(tweet, "legacy", "id_str"));
+  const postId = tweetIdOf(tweet);
   if (postId === undefined) {
     return null;
   }
@@ -434,9 +460,27 @@ function parseSingleTweet(tweet: Json, now: number): ParsedPost | null {
   return { postId, items };
 }
 
+/** The tweet's own id. */
+function tweetIdOf(tweet: Json): string | undefined {
+  return asString(tweet.rest_id) ?? asString(dig(tweet, "legacy", "id_str"));
+}
+
+/** `post` with `aliasIds` added (no repeats, never its own id). Returns `post` if nothing is new. */
+function withAliases(post: ParsedPost, aliasIds: readonly string[]): ParsedPost {
+  const merged = new Set(post.aliasIds);
+  const known = merged.size;
+  for (const id of aliasIds) {
+    if (id !== post.postId) {
+      merged.add(id);
+    }
+  }
+  return merged.size === known ? post : { ...post, aliasIds: [...merged] };
+}
+
 /**
  * One `tweet_results.result` → the posts it shows on screen: for a repost, the original post
- * (the media lives there); for a quote, the quoting post followed by the quoted post.
+ * (the media lives there), which carries the repost's id in `aliasIds`; for a quote, the quoting
+ * post followed by the quoted post.
  * Posts without media are returned too (with `items: []`) so the post cache knows them.
  */
 export function parseTweetResults(result: unknown, now: number = Date.now()): ParsedPost[] {
@@ -444,11 +488,14 @@ export function parseTweetResults(result: unknown, now: number = Date.now()): Pa
   if (tweet === undefined) {
     return [];
   }
-  const retweeted = dig(tweet, "legacy", "retweeted_status_result", "result");
+  const retweeted =
+    dig(tweet, "legacy", "retweeted_status_result", "result") ??
+    dig(tweet, "legacy", "retweeted_status_results", "result");
   if (retweeted !== undefined) {
-    const expanded = parseTweetResults(retweeted, now);
-    if (expanded.length > 0) {
-      return expanded;
+    const [original, ...others] = parseTweetResults(retweeted, now);
+    if (original !== undefined) {
+      const repostId = tweetIdOf(tweet);
+      return [withAliases(original, repostId === undefined ? [] : [repostId]), ...others];
     }
   }
   const posts: ParsedPost[] = [];
@@ -456,7 +503,9 @@ export function parseTweetResults(result: unknown, now: number = Date.now()): Pa
   if (main !== null) {
     posts.push(main);
   }
-  const quoted = unwrapTweet(dig(tweet, "quoted_status_result", "result"));
+  const quoted = unwrapTweet(
+    dig(tweet, "quoted_status_result", "result") ?? dig(tweet, "quoted_tweet_results", "result"),
+  );
   if (quoted !== undefined) {
     const quotedPost = parseSingleTweet(quoted, now);
     if (quotedPost !== null) {
@@ -488,8 +537,8 @@ export function inspectTimelineResponse(
   body: unknown,
   now: number = Date.now(),
 ): TimelineInspection {
-  const posts: ParsedPost[] = [];
-  const seen = new Set<string>();
+  // Keyed by postId; a Map keeps the order of first appearance.
+  const posts = new Map<string, ParsedPost>();
   let instructionsFound = false;
   let contentEntryCount = 0;
 
@@ -504,10 +553,11 @@ export function inspectTimelineResponse(
           contentEntryCount++;
           for (const result of findTweetResults(entry)) {
             for (const post of parseTweetResults(result, now)) {
-              if (!seen.has(post.postId)) {
-                seen.add(post.postId);
-                posts.push(post);
-              }
+              const kept = posts.get(post.postId);
+              posts.set(
+                post.postId,
+                kept === undefined ? post : withAliases(kept, post.aliasIds ?? []),
+              );
             }
           }
         } catch {
@@ -516,7 +566,7 @@ export function inspectTimelineResponse(
       }
     }
   }
-  return { posts, instructionsFound, contentEntryCount };
+  return { posts: [...posts.values()], instructionsFound, contentEntryCount };
 }
 
 /** All posts in a timeline-like GraphQL response, in order, deduped by postId. */

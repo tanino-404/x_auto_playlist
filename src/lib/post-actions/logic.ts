@@ -1,8 +1,8 @@
 // Pure helpers for post actions (F-4C, docs/architecture.md §6.8). No DOM, no chrome.*.
 
 import { type MessageKey, t } from "@/lib/i18n";
-import type { PostActionOperation } from "@/shared/constants";
-import { POST_ACTION_OPERATIONS, X_WEB_BEARER } from "@/shared/constants";
+import type { PostActionOperation, XClient } from "@/shared/constants";
+import { POST_ACTION_OPERATIONS, X_WEB_BEARER, X_WEB_POST_ACTIONS } from "@/shared/constants";
 import type { PostFlags } from "@/shared/types";
 
 export type PostAction = "like" | "bookmark" | "repost";
@@ -30,11 +30,50 @@ export type PostActionResult =
 
 export type QueryIds = Partial<Record<PostActionOperation, string>>;
 
+/** A query id together with the client it belongs to and that client's name of the operation. */
+export interface LearnedQueryId {
+  client: XClient;
+  name: string;
+  queryId: string;
+}
+
+/** The mutations behind the like / repost buttons. There is no bookmark button (§6.8). */
+const BUTTON_OPERATIONS = [
+  "FavoriteTweet",
+  "UnfavoriteTweet",
+  "CreateRetweet",
+  "DeleteRetweet",
+] as const satisfies readonly PostActionOperation[];
+
 const OPERATION_SET: ReadonlySet<string> = new Set(POST_ACTION_OPERATIONS);
+const X_WEB_OPERATIONS: ReadonlyMap<string, PostActionOperation> = new Map(
+  Object.entries(X_WEB_POST_ACTIONS),
+);
 const QUERY_ID_PATTERN = /^[\w-]+$/;
 
 export function isPostActionOperation(value: string): value is PostActionOperation {
   return OPERATION_SET.has(value);
+}
+
+/** The operation a client calls `name`, or null when it is not a post action. */
+export function operationOf(client: XClient, name: string): PostActionOperation | null {
+  if (client === "x-web") {
+    return X_WEB_OPERATIONS.get(name) ?? null;
+  }
+  return isPostActionOperation(name) ? name : null;
+}
+
+/** The client's own name of `operation`, or null when it is not supported there (bookmarks). */
+export function operationNameFor(client: XClient, operation: PostActionOperation): string | null {
+  if (client === "legacy") {
+    return operation;
+  }
+  for (const [name, mapped] of X_WEB_OPERATIONS) {
+    if (mapped === operation) {
+      return name;
+    }
+  }
+  return null;
 }
 
 export function isValidQueryId(value: string): boolean {
@@ -42,7 +81,7 @@ export function isValidQueryId(value: string): boolean {
 }
 
 const OPS = POST_ACTION_OPERATIONS.join("|");
-const QUOTE = `["']`;
+const QUOTE = "[\"'`]";
 const FORWARD = new RegExp(
   String.raw`queryId\s*:\s*${QUOTE}([\w-]+)${QUOTE}\s*,\s*operationName\s*:\s*${QUOTE}(${OPS})${QUOTE}`,
   "g",
@@ -77,8 +116,35 @@ export function extractQueryIds(source: string): QueryIds {
   return ids;
 }
 
-export function hasAllQueryIds(ids: QueryIds): boolean {
-  return POST_ACTION_OPERATIONS.every((operation) => typeof ids[operation] === "string");
+const X_WEB_PARAMS = /\bparams\s*:\s*\{\s*id\s*:\s*(["'`])([\w-]+)\1/g;
+const X_WEB_KIND = /\bname\s*:\s*(["'`])(\w+)\1\s*,\s*operationKind\s*:\s*(["'`])(\w+)\3/;
+/** How far after the id the name may be; `metadata` sits in between and is usually empty. */
+const X_WEB_PARAMS_SPAN = 4000;
+
+/**
+ * Same as extractQueryIds for the x-web client, whose compiled requests end with
+ * `params:{id:"gWHQmsY1Atd_XuOoMR2v5A",metadata:{},name:"FavoriteTweet",operationKind:"mutation",…}`
+ * (quoted with backticks). The keys of the result are our operation names, not X's.
+ */
+export function extractXWebQueryIds(source: string): QueryIds {
+  const ids: QueryIds = {};
+  const starts = [...source.matchAll(X_WEB_PARAMS)];
+  starts.forEach((match, index) => {
+    // Up to the next params block, so an id is never paired with another request's name.
+    const from = match.index + match[0].length;
+    const to = Math.min(starts[index + 1]?.index ?? source.length, from + X_WEB_PARAMS_SPAN);
+    const kind = X_WEB_KIND.exec(source.slice(from, to));
+    const operation = kind?.[4] === "mutation" ? operationOf("x-web", kind[2] ?? "") : null;
+    if (operation !== null) {
+      ids[operation] ??= match[2];
+    }
+  });
+  return ids;
+}
+
+/** True when every mutation behind a button is known. */
+export function hasAllQueryIds(ids: Partial<Record<PostActionOperation, unknown>>): boolean {
+  return BUTTON_OPERATIONS.every((operation) => ids[operation] !== undefined);
 }
 
 /** The flag an action toggles. */
@@ -105,6 +171,7 @@ export function operationFor(action: PostAction, on: boolean): PostActionOperati
   }
 }
 
+/** Variables of the old client. x-web takes only `tweetId` for all of its mutations. */
 export function variablesFor(
   operation: PostActionOperation,
   postId: string,
@@ -128,13 +195,14 @@ export interface PostActionRequest {
 
 export function buildRequest(
   operation: PostActionOperation,
-  queryId: string,
+  { client, name, queryId }: LearnedQueryId,
   postId: string,
   csrfToken: string,
   language = "ja",
 ): PostActionRequest {
+  const xWeb = client === "x-web";
   return {
-    url: `https://x.com/i/api/graphql/${queryId}/${operation}`,
+    url: `${xWeb ? "https://api.x.com/graphql" : "https://x.com/i/api/graphql"}/${queryId}/${name}`,
     init: {
       method: "POST",
       credentials: "include",
@@ -146,7 +214,11 @@ export function buildRequest(
         "x-twitter-client-language": language,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ variables: variablesFor(operation, postId), queryId }),
+      body: JSON.stringify(
+        xWeb
+          ? { queryId, variables: { tweetId: postId } }
+          : { variables: variablesFor(operation, postId), queryId },
+      ),
     },
   };
 }
@@ -176,8 +248,15 @@ export type ResponseVerdict =
 
 const AUTOMATION_SUSPECTED_CODE = 226;
 
-/** HTTP status + parsed body → success or failure reason. 200 with `errors` is a failure. */
-export function classifyResponse(status: number, body: unknown): ResponseVerdict {
+/**
+ * HTTP status + parsed body → success or failure reason. 200 with `errors` is a failure; so is
+ * 200 without `data` from the x-web client.
+ */
+export function classifyResponse(
+  status: number,
+  body: unknown,
+  client: XClient = "legacy",
+): ResponseVerdict {
   if (status === 401 || status === 403) {
     return { ok: false, reason: "unauthorized", status };
   }
@@ -209,6 +288,9 @@ export function classifyResponse(status: number, body: unknown): ResponseVerdict
       verdict.message = first.message;
     }
     return verdict;
+  }
+  if (client === "x-web" && ((body as { data?: unknown }).data ?? null) === null) {
+    return { ok: false, reason: "unknown", status };
   }
   return { ok: true };
 }

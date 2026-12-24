@@ -48,6 +48,8 @@ export interface PlaylistItem {
 export interface ParsedPost {
   postId: string;
   items: PlaylistItem[];
+  /** Ids of reposts that showed this post. The page may link a repost by either id. */
+  aliasIds?: string[];
 }
 
 export type PlaylistMode = "auto" | "manual";

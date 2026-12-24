@@ -4,7 +4,7 @@
 // light 1-second location poll covers anything else.
 
 import type { ReadonlySignal } from "@preact/signals";
-import { signal } from "@preact/signals";
+import { batch, signal } from "@preact/signals";
 import type { Store } from "@/lib/store";
 import type { PageKind } from "@/shared/types";
 
@@ -13,7 +13,12 @@ const DEBUG = import.meta.env.DEV;
 
 export interface PageInfo {
   kind: PageKind;
-  /** kind + ":" + pathname (query and hash ignored). */
+  /**
+   * Identifies the list the page shows; a change of key resets the auto playlist. Normally
+   * kind + ":" + pathname, plus the query parameters that change what the page lists (see
+   * keyQuery) when present, e.g. "search:/search?q=cats&f=live". The rest is ignored. URLs of
+   * the same list share one key (see keyPath), because X rewrites the URL after loading.
+   */
   key: string;
   url: string;
 }
@@ -113,9 +118,9 @@ function classify(segments: string[]): PageKind {
       return "user-media";
     }
   }
-  // Profile tabs (F-61): /<user>, /<user>/with_replies, /<user>/reposts.
+  // Profile tabs (F-61): /<user>, /<user>/all, /<user>/with_replies, /<user>/reposts.
   if (isScreenName(first)) {
-    if (segments.length === 1) {
+    if (segments.length === 1 || (segments.length === 2 && second === "all")) {
       return "user-posts";
     }
     if (segments.length === 2 && second === "with_replies") {
@@ -128,16 +133,66 @@ function classify(segments: string[]): PageKind {
   return "other";
 }
 
+/** Query parameters that are part of the page key, in key order. */
+const SEARCH_KEY_PARAMS = ["q", "f", "pf", "lf"] as const;
+const PROFILE_KEY_PARAMS = ["sort"] as const;
+
+function keyQuery(kind: PageKind, url: string): string {
+  let names: readonly string[] = [];
+  if (kind === "search") {
+    names = SEARCH_KEY_PARAMS;
+  } else if (kind.startsWith("user-")) {
+    names = PROFILE_KEY_PARAMS;
+  }
+  const kept = new URLSearchParams();
+  if (names.length > 0) {
+    // Only reached for URLs that classify() could read, so this does not throw.
+    const params = new URL(url, "https://x.com").searchParams;
+    for (const name of names) {
+      const value = params.get(name)?.trim();
+      if (value) {
+        kept.set(name, value);
+      }
+    }
+  }
+  const query = kept.toString();
+  return query === "" ? "" : `?${query}`;
+}
+
+/** The viewer's own bookmarks; folders below these paths are lists of their own. */
+const BOOKMARKS_PATHS: ReadonlySet<string> = new Set([
+  "/i/bookmarks",
+  "/i/history",
+  "/i/history/bookmarks",
+]);
+
+/** The path part of the page key, the same for every URL of one list. */
+function keyPath(kind: PageKind, pathname: string, segments: string[]): string {
+  if (kind === "status") {
+    // Only the id counts: X rewrites /i/status/<id> and /nasa/status/<id> to /NASA/status/<id>,
+    // and /photo/1 etc. are the same post.
+    return segments[2] ?? pathname;
+  }
+  if (kind.startsWith("user-")) {
+    return pathname.toLowerCase(); // user names are case-insensitive.
+  }
+  if (kind === "bookmarks" && BOOKMARKS_PATHS.has(pathname)) {
+    return "/i/bookmarks";
+  }
+  if (kind === "likes") {
+    // X shows /<user>/likes to that user only, so it is always the viewer's own list.
+    return "/i/history/likes";
+  }
+  return pathname;
+}
+
 /** Pure: which page `url` is. */
 export function getPageInfo(url: string): PageInfo {
-  let pathname = normalizePath(pathnameOf(url));
+  const pathname = normalizePath(pathnameOf(url));
   const segments = pathname.split("/").filter((segment) => segment !== "");
   const kind = classify(segments);
-  if (kind === "status") {
-    // /<user>/status/<id>/photo/1 etc. are the same post.
-    pathname = `/${segments.slice(0, 3).join("/")}`;
-  }
-  return { kind, key: `${kind}:${pathname}`, url };
+  const key = `${kind}:${keyPath(kind, pathname, segments)}${keyQuery(kind, url)}`;
+  return { kind, key, url };
 }
 
 /**
@@ -188,12 +243,17 @@ export function createNavigation(deps: { store: Pick<Store, "resetAutoPlaylist">
       }
       return;
     }
-    current.value = next;
     if (DEBUG) {
-      console.debug(`[XAP] page ${previous.kind} -> ${next.kind} ${next.url}`);
+      console.info(`[XAP] page ${previous.kind} -> ${next.kind}`);
     }
     // §6.5: the playing item keeps playing; only the auto list is rebuilt.
-    store.resetAutoPlaylist(next.key);
+    // Reset first: effects on `current` run synchronously, and the collector's one adds the
+    // prefetched items, which a later reset would wipe. Batched so that no effect (e.g. the
+    // scroller's) sees the new list together with the old page.
+    batch(() => {
+      store.resetAutoPlaylist(next.key);
+      current.value = next;
+    });
   };
   const checkSoon = () => {
     // The URL is committed after the event handlers run.

@@ -2,7 +2,9 @@
 
 import type { ReadonlySignal, Signal } from "@preact/signals";
 import { batch, computed, effect, signal, untracked } from "@preact/signals";
+import { isExtensionAlive } from "@/lib/extension-context";
 import { initI18n, t } from "@/lib/i18n";
+import { countCopies, createAutoMemory, dropRestoredCopies } from "@/lib/store/auto-memory";
 import type { CollectorStatus, RateLimitState } from "@/lib/store/collector-state";
 import { INITIAL_RATE_LIMIT, nextRateLimit } from "@/lib/store/collector-state";
 import { clampPanelWidth, mergeSettings, mergeUiPrefs } from "@/lib/store/merge";
@@ -110,14 +112,19 @@ export interface Store {
   rateLimit: Signal<RateLimitState>;
   setRateLimit(rateLimit: InterceptedResponse["rateLimit"], status: number): void;
   /**
-   * SPA navigation (§6.5): empties auto.items and sets auto.pageKey. playback.currentId is
-   * kept so the playing item keeps playing (currentItem still resolves it).
+   * SPA navigation (§6.5): sets auto.pageKey and replaces auto.items with the list kept from
+   * the last visit to that page (empty when there is none). playback.currentId is kept so the
+   * playing item keeps playing (currentItem still resolves it).
    */
   resetAutoPlaylist(pageKey: string): void;
   /** Latest user-facing notice (e.g. right-click add result), or null. */
   notice: Signal<Notice | null>;
   /** Sets the notice (`at` is stamped now); null clears it. */
   setNotice(notice: Omit<Notice, "at"> | null): void;
+  /** True once this tab outlived its extension (updated or removed): nothing is saved anymore. */
+  extensionStale: ReadonlySignal<boolean>;
+  /** Sets extensionStale and shows one notice. Later calls do nothing. */
+  markExtensionStale(): void;
   /**
    * F-4C: merges `patch` into the `post` flags of every item (auto and manual, plus the
    * detached playing item) whose postId matches.
@@ -166,12 +173,22 @@ async function readStoredManualPlaylist(): Promise<ManualPlaylist> {
   }
 }
 
-function debouncedSave<T>(
-  area: chrome.storage.StorageArea,
-  areaName: string,
-  key: string,
-  read: () => T,
-): () => void {
+/** Never throws. In a tab that outlived its extension, saving is impossible and is skipped. */
+async function save(areaName: "local" | "session", key: string, value: unknown): Promise<void> {
+  if (!isExtensionAlive()) {
+    return;
+  }
+  try {
+    // set() throws synchronously when the extension context is gone.
+    await chrome.storage[areaName].set({ [key]: value });
+  } catch (error) {
+    if (isExtensionAlive()) {
+      console.warn(`x-auto-playlist: failed to save "${key}" to chrome.storage.${areaName}`, error);
+    }
+  }
+}
+
+function debouncedSave<T>(areaName: "local" | "session", key: string, read: () => T): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let first = true;
   return effect(() => {
@@ -186,12 +203,7 @@ function debouncedSave<T>(
     }
     timer = setTimeout(() => {
       timer = undefined;
-      area.set({ [key]: snapshot }).catch((error: unknown) => {
-        console.warn(
-          `x-auto-playlist: failed to save "${key}" to chrome.storage.${areaName}`,
-          error,
-        );
-      });
+      void save(areaName, key, snapshot);
     }, SAVE_DEBOUNCE_MS);
   });
 }
@@ -217,9 +229,13 @@ export async function initStore(): Promise<Store> {
   const collectorStatus = signal<CollectorStatus>("unknown");
   const rateLimit = signal<RateLimitState>({ ...INITIAL_RATE_LIMIT });
   const notice = signal<Notice | null>(null);
+  const extensionStale = signal(false);
   // The playing auto item that resetAutoPlaylist() removed from the list, so the player
   // window can keep showing it until playback moves on.
   const detachedCurrent = signal<PlaylistItem | null>(null);
+  const autoMemory = createAutoMemory();
+  // Restored items of the current page that X has not sent again yet (see dropRestoredCopies).
+  let restoredCopies = new Map<string, number>();
 
   const currentItem = computed(() => {
     const id = playback.value.currentId;
@@ -243,16 +259,11 @@ export async function initStore(): Promise<Store> {
     }
   });
 
-  debouncedSave(chrome.storage.local, "local", STORAGE_KEYS.settings, () => settings.value);
-  debouncedSave(chrome.storage.local, "local", STORAGE_KEYS.uiPrefs, () => uiPrefs.value);
+  debouncedSave("local", STORAGE_KEYS.settings, () => settings.value);
+  debouncedSave("local", STORAGE_KEYS.uiPrefs, () => uiPrefs.value);
   // Via computed so that changes to playlist.auto do not trigger a session write.
   const manualSnapshot = computed(() => playlist.value.manual);
-  debouncedSave(
-    chrome.storage.session,
-    "session",
-    SESSION_KEYS.manualPlaylist,
-    () => manualSnapshot.value,
-  );
+  debouncedSave("session", SESSION_KEYS.manualPlaylist, () => manualSnapshot.value);
 
   const updatePlayback = (patch: Partial<StorePlaybackState>) => {
     playback.value = { ...playback.value, ...patch };
@@ -321,7 +332,10 @@ export async function initStore(): Promise<Store> {
       const { currentId } = playback.value;
       const dedupe = settings.value.dedupe;
       if (target === "auto") {
-        const next = insertItems(current.auto.items, items, { position, currentId, dedupe });
+        const incoming = dedupe
+          ? items
+          : dropRestoredCopies(current.auto.items, items, restoredCopies);
+        const next = insertItems(current.auto.items, incoming, { position, currentId, dedupe });
         if (next !== current.auto.items) {
           playlist.value = { ...current, auto: { ...current.auto, items: next } };
         }
@@ -413,25 +427,54 @@ export async function initStore(): Promise<Store> {
     },
     resetAutoPlaylist(pageKey) {
       const current = playlist.peek();
-      const { currentId, selectedId } = playback.peek();
-      const playing = current.auto.items.find((item) => item.id === currentId);
-      if (playing !== undefined) {
-        detachedCurrent.value = playing;
+      const { currentId, selectedId, playedIds } = playback.peek();
+      const { includeImages, playedHandling } = settings.peek();
+      const now = Date.now();
+      autoMemory.remember(current.auto.pageKey, current.auto.items, now);
+      let items = autoMemory.take(pageKey, now);
+      if (!includeImages) {
+        items = items.filter((item) => item.kind !== "photo");
       }
-      playlist.value = { ...current, auto: { pageKey, items: [] } };
-      if (
-        selectedId !== null &&
-        current.auto.items.some((item) => item.id === selectedId) &&
-        !current.manual.items.some((item) => item.id === selectedId)
-      ) {
-        updatePlayback({ selectedId: null });
+      if (playedHandling === "remove") {
+        // Items may have finished playing after the user left the page.
+        const drop = new Set(playedIdsToRemove(items, playedIds, currentId));
+        items = items.filter((item) => !drop.has(item.id));
       }
+      restoredCopies = countCopies(items);
+      batch(() => {
+        const playing = current.auto.items.find((item) => item.id === currentId);
+        if (items.some((item) => item.id === currentId)) {
+          // Back in the list: from here on it is an ordinary playing item.
+          detachedCurrent.value = null;
+        } else if (playing !== undefined) {
+          detachedCurrent.value = playing;
+        }
+        playlist.value = { ...current, auto: { pageKey, items } };
+        if (
+          selectedId !== null &&
+          current.auto.items.some((item) => item.id === selectedId) &&
+          !current.manual.items.some((item) => item.id === selectedId)
+        ) {
+          updatePlayback({ selectedId: null });
+        }
+      });
     },
     notice,
     setNotice(next) {
       notice.value = next === null ? null : { ...next, at: Date.now() };
     },
+    extensionStale,
+    markExtensionStale() {
+      if (extensionStale.peek()) {
+        return;
+      }
+      batch(() => {
+        extensionStale.value = true;
+        store.setNotice({ kind: "info", text: t("panel.banner.stale") });
+      });
+    },
     setPostFlags(postId, patch) {
+      autoMemory.setPostFlags(postId, patch);
       batch(() => {
         const current = playlist.peek();
         const autoItems = applyPostFlags(current.auto.items, postId, patch);

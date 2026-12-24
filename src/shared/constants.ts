@@ -16,18 +16,30 @@ export const TARGET_OPERATIONS = [
   "UserRepliesTimeline",
   "UserRepostsTimeline",
   "UserHighlightsTweets",
+  // Alternative names of the same tabs. page.ts already maps them; they must be listed here too,
+  // otherwise the interceptor drops them before the collector sees them.
+  "UserTweets",
+  "UserTweetsAndReplies",
+  "UserHighlightsTimeline",
   "SearchTimeline",
   "TweetDetail",
+  // Names used by X's rewritten web client (seen 2026-12-24). The old names above are kept because
+  // X may still serve the previous client.
+  "HomeLatestTimelineQuery",
+  "BookmarkTimeline",
+  "likesQuery",
+  "SearchByRawQuery",
 ] as const;
 
 export type TargetOperation = (typeof TARGET_OPERATIONS)[number];
 
 /**
- * Matches /i/api/graphql/<queryId>/<OperationName>.
+ * Matches the path of a GraphQL call: /i/api/graphql/<queryId>/<OperationName> on x.com, or
+ * /graphql/<queryId>/<OperationName> on api.x.com (the rewritten client, 2026-12).
  * X sometimes issues a "bundle.<OperationName>" variant of the same query; the optional
  * prefix is skipped so both resolve to the same operation name.
  */
-export const GRAPHQL_URL_PATTERN = /\/i\/api\/graphql\/[^/]+\/(?:bundle\.)?([A-Za-z0-9_]+)/;
+export const GRAPHQL_URL_PATTERN = /^\/(?:i\/api\/)?graphql\/[^/]+\/(?:bundle\.)?([A-Za-z0-9_]+)/;
 
 export const PANEL = {
   defaultWidth: 360,
@@ -82,6 +94,21 @@ export const POST_ACTION_OPERATIONS = [
 ] as const;
 
 export type PostActionOperation = (typeof POST_ACTION_OPERATIONS)[number];
+
+/**
+ * Which X web client a mutation id belongs to. They differ in host, operation names and variable
+ * names: "legacy" = x.com/i/api/graphql with tweet_id, "x-web" = api.x.com/graphql with tweetId
+ * (the client X rolled out in 2026-12).
+ */
+export type XClient = "legacy" | "x-web";
+
+/** Operation names X's rewritten client uses → the names above. Read from X's scripts 2026-12-24. */
+export const X_WEB_POST_ACTIONS: Readonly<Record<string, PostActionOperation>> = {
+  FavoriteTweet: "FavoriteTweet",
+  likeButtonControlUnfavoriteMutation: "UnfavoriteTweet",
+  CreateRetweet: "CreateRetweet",
+  retweetButtonUnretweetMutation: "DeleteRetweet",
+};
 
 /**
  * Bearer token of X's public web client. It is the same for every browser session and has been

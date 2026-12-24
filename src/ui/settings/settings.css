@@ -77,10 +77,6 @@
   border-bottom: 1px solid var(--xap-border);
 }
 
-.xap-settings__row:last-child {
-  border-bottom: none;
-}
-
 .xap-settings__label {
   font-size: var(--xap-text-md);
   line-height: 1.35;
@@ -246,6 +242,44 @@
   font-size: var(--xap-text-xs);
   line-height: 16px;
   text-align: center;
+}
+
+/* About (F-67). The last setting row's hairline separates it, so no border of its own. */
+.xap-settings__about {
+  padding-top: var(--xap-space-3);
+  font-size: var(--xap-text-sm);
+  color: var(--xap-fg-muted);
+}
+
+.xap-settings__about-title {
+  margin: 0 0 var(--xap-space-2);
+  font-size: var(--xap-text-md);
+  color: var(--xap-fg);
+}
+
+.xap-settings__about-list {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--xap-space-1) var(--xap-space-3);
+  margin: 0;
+}
+
+.xap-settings__about-list dt,
+.xap-settings__about-list dd {
+  margin: 0;
+}
+
+.xap-settings__about-list dd {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.xap-settings__about-value {
+  user-select: text;
+}
+
+.xap-settings__about-note {
+  margin: var(--xap-space-2) 0 0;
 }
 
 @container xap-panel (max-width: 339px) {

@@ -398,6 +398,23 @@ describe("query id learning", () => {
     ]);
   });
 
+  it("keeps working when the cache write throws synchronously (extension updated)", async () => {
+    const storage: QueryIdStorage = {
+      get: async () => ({}),
+      set: () => {
+        throw new Error("Extension context invalidated.");
+      },
+    };
+    const t = setup({ storage });
+    expect(() => t.postActions.learnQueryId("CreateBookmark", "obsQ")).not.toThrow();
+    // The ids found by the bundle scan are used although they could not be cached.
+    expect(await t.postActions.toggle("100", "like")).toEqual({
+      ok: true,
+      action: "like",
+      on: true,
+    });
+  });
+
   it("caches ids in session storage with the bundle URL and reuses them", async () => {
     const saved: Record<string, unknown> = {};
     const storage: QueryIdStorage = {
@@ -408,13 +425,30 @@ describe("query id learning", () => {
     };
     const first = setup({ storage });
     await first.postActions.toggle("100", "like");
-    expect(saved[QUERY_ID_CACHE_KEY]).toEqual({ bundleUrl: BUNDLE_URL, ids: IDS });
+    expect(saved[QUERY_ID_CACHE_KEY]).toEqual({
+      entries: Object.entries(IDS).map(([operation, queryId]) => ({
+        client: "legacy",
+        operation,
+        queryId,
+        url: BUNDLE_URL,
+      })),
+    });
 
     const second = setup({ storage });
     await second.postActions.toggle("100", "like");
     expect(second.calls.map((c) => c.url)).toEqual([
       "https://x.com/i/api/graphql/favQ/FavoriteTweet",
     ]);
+  });
+
+  it("still reads the cache written by v1.1.2 and earlier ({ bundleUrl, ids })", async () => {
+    const storage: QueryIdStorage = {
+      get: async () => ({ [QUERY_ID_CACHE_KEY]: { bundleUrl: BUNDLE_URL, ids: IDS } }),
+      set: async () => undefined,
+    };
+    const t = setup({ storage });
+    await t.postActions.toggle("100", "like");
+    expect(t.calls.map((c) => c.url)).toEqual(["https://x.com/i/api/graphql/favQ/FavoriteTweet"]);
   });
 
   it("rescans when the cached bundle URL is no longer on the page", async () => {

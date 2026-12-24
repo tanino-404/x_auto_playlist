@@ -164,6 +164,20 @@ function StatusBanners({ store }: { store: Store }) {
   );
 }
 
+/** This tab still runs the scripts from before an extension update; only a reload fixes that. */
+function StaleBanner() {
+  return (
+    <div class="xap-panel__banners">
+      <div class="xap-panel__banner xap-panel__banner--action" data-tone="muted" role="status">
+        <span>{t("panel.banner.stale")}</span>
+        <button type="button" class="xap-panel__banner-btn" onClick={() => location.reload()}>
+          {t("panel.banner.stale.reload")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function SidePanel({ store, player, leaving = false }: SidePanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const dragState = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
@@ -171,6 +185,7 @@ export function SidePanel({ store, player, leaving = false }: SidePanelProps) {
   const width = store.uiPrefs.value.panelWidth;
   const mode = store.settings.value.mode;
   const itemCount = store.itemCount.value;
+  const stale = store.extensionStale.value;
   const [view, setView] = useState<"list" | "settings">("list");
   // Opening: the panel box takes its width at once (the split-view document shrinks without a
   // transition, see src/lib/layout) and only its contents slide in. Later list <-> settings
@@ -274,11 +289,14 @@ export function SidePanel({ store, player, leaving = false }: SidePanelProps) {
 
       <Transport store={store} player={player} />
 
+      {/* Also above the settings: changes made there are no longer saved. */}
+      {stale && <StaleBanner />}
+
       {view === "settings" ? (
         <SettingsView store={store} onBack={() => setView("list")} />
       ) : (
         <>
-          <StatusBanners store={store} />
+          {!stale && <StatusBanners store={store} />}
           <div class="xap-panel__body" data-empty={itemCount === 0 ? "true" : "false"}>
             {itemCount === 0 ? (
               <p class="xap-panel__empty">{t("panel.empty")}</p>

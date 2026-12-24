@@ -399,6 +399,39 @@
   background: var(--xap-bg-elevated);
 }
 
+/* A banner with a button (extension updated: reload the tab). */
+.xap-panel__banner--action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--xap-space-2);
+  color: var(--xap-fg);
+}
+
+.xap-panel__banner-btn {
+  appearance: none;
+  flex: none;
+  height: 26px;
+  padding: 0 var(--xap-space-2);
+  border: 1px solid var(--xap-border-strong);
+  border-radius: var(--xap-radius-sm);
+  background: var(--xap-bg);
+  color: var(--xap-fg);
+  font-size: var(--xap-text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--xap-dur) var(--xap-ease);
+}
+
+.xap-panel__banner-btn:hover {
+  background: var(--xap-bg-hover);
+}
+
+.xap-panel__banner-btn:focus-visible {
+  outline: 2px solid var(--xap-focus);
+  outline-offset: 1px;
+}
+
 .xap-panel__banner + .xap-panel__banner {
   border-top: 1px solid var(--xap-border);
 }

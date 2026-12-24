@@ -10,12 +10,26 @@ describe("matchOperation", () => {
     );
   });
 
+  it.each([...TARGET_OPERATIONS])("matches %s on api.x.com (rewritten client)", (operation) => {
+    expect(matchOperation(`https://api.x.com/graphql/AbC-123_xyz/${operation}?variables=x`)).toBe(
+      operation,
+    );
+  });
+
+  it("matches the Following tab of the rewritten client", () => {
+    expect(
+      matchOperation(
+        "https://api.x.com/graphql/y8stEQSbpQysb6lubQ35nA/HomeLatestTimelineQuery?variables=%7B%7D",
+      ),
+    ).toBe("HomeLatestTimelineQuery");
+  });
+
   it("treats bundle.<Operation> as <Operation>", () => {
     expect(matchOperation("https://x.com/i/api/graphql/q1/bundle.HomeTimeline?variables=x")).toBe(
       "HomeTimeline",
     );
     expect(matchOperation("/i/api/graphql/q1/bundle.Likes")).toBe("Likes");
-    expect(matchOperation("https://x.com/i/api/graphql/q1/bundle.UserTweets")).toBeNull();
+    expect(matchOperation("https://x.com/i/api/graphql/q1/bundle.UserByScreenName")).toBeNull();
   });
 
   it("accepts relative URLs (XHR open() is often called with a path)", () => {
@@ -26,16 +40,20 @@ describe("matchOperation", () => {
 
   it("does not look at the query string", () => {
     expect(
-      matchOperation("https://x.com/i/api/graphql/q/UserTweets?next=/i/api/graphql/q/Likes"),
+      matchOperation("https://x.com/i/api/graphql/q/UserByScreenName?next=/i/api/graphql/q/Likes"),
     ).toBeNull();
   });
 
   it.each([
-    "https://x.com/i/api/graphql/q/UserTweets",
+    "https://x.com/i/api/graphql/q/UserByScreenName",
     "https://x.com/i/api/graphql/q/CreateTweet",
     "https://x.com/i/api/2/notifications/all.json",
     "https://x.com/home",
     "https://x.com/i/api/graphql/HomeTimeline",
+    "https://api.x.com/graphql/HomeTimeline",
+    "https://api.x.com/graphql/q/UserByScreenName",
+    "https://example.com/proxy/graphql/q/HomeTimeline",
+    "https://example.com/x/i/api/graphql/q/HomeTimeline",
     "",
   ])("rejects %j", (url) => {
     expect(matchOperation(url)).toBeNull();

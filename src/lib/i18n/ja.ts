@@ -14,6 +14,8 @@ export const ja = {
   "panel.clear.label": "プレイリストを空にする",
   "panel.banner.broken": "X から情報を取得できません。拡張機能の更新が必要かもしれません",
   "panel.banner.rateLimited": "X の読み込み制限のため待機中",
+  "panel.banner.stale": "拡張機能が更新されました。X のタブを再読み込みしてください",
+  "panel.banner.stale.reload": "再読み込み",
 
   // Playlist rows
   "list.label": "プレイリスト",
@@ -167,6 +169,12 @@ export const ja = {
   "settings.postActions.aria": "再生ウィンドウからの投稿操作",
   "settings.postActions.note":
     "いいね・リポストのボタンを出します。押したときだけ X に送信します。",
+  "settings.about.title": "アプリについて",
+  "settings.about.name": "名前",
+  "settings.about.version": "バージョン",
+  "settings.about.built": "ビルド日時",
+  "settings.about.diagnostic": "（診断版）",
+  "settings.about.note": "更新したあとは X のタブを再読み込みすると反映されます",
 } as const;
 
 export type MessageKey = keyof typeof ja;
